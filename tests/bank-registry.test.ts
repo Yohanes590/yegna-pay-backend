@@ -4,7 +4,11 @@ import { tryResolveExplicitBank, detectBankFromUrl, resolveBankAndTransaction } 
 import { normalizeBankIdentifier, getBankConfig } from "../lib/bank-registry.js";
 import { getRuntimeBankByPlatform, listEnabledBanks } from "../modules/verification/bank.registry.js";
 import { cbeAdapter, awashAdapter, boaAdapter } from "../modules/verification/adapters/index.js";
-import { parseCbeMbReceiptHtml } from "../lib/reading-function/CBE-MbReceipt-reader.js";
+import {
+    extractCbeMbReceiptFromText,
+    parseCbeMbReceiptHtml,
+} from "../lib/reading-function/CBE-MbReceipt-reader.js";
+import { normalizeBankReceiptName } from "../service/bank-features/unified-bank-check.js";
 
 describe("bank registry", () => {
     it("loads three enabled banks from config", () => {
@@ -111,6 +115,41 @@ describe("bank registry", () => {
         assert.equal(parsed.transferredAmount, "500.00 ETB");
         assert.equal(parsed.referenceNo, "FT26063D7W5C");
         assert.match(parsed.receiver, /MERCHANT/);
+    });
+
+    it("parses mbreciept line-block layout (CBE birr web receipt)", () => {
+        const sample = `Payer:
+Leul Chali Kitela
+Account:
+1****0222
+Receiver:
+Hailu Beyene Merkebu
+Account:
+1****6033
+Payment Type:
+A2A
+Payment Date & Time:
+Dec 2, 2026, 3:46 PM
+Reference No. (VAT Invoice No):
+FT26336CWR2X
+Reason / Type of service:
+MB Transfer
+Transferred Amount:
+2699.00 ETB`;
+
+        const fromText = extractCbeMbReceiptFromText(sample);
+        assert.equal(fromText.receiver, "Hailu Beyene Merkebu");
+        assert.equal(fromText.payer, "Leul Chali Kitela");
+        assert.equal(fromText.transferredAmount, "2699.00 ETB");
+        assert.equal(fromText.referenceNo, "FT26336CWR2X");
+
+        const wrapped = `<div>${sample.split("\n").map((l) => `<p>${l}</p>`).join("")}</div>`;
+        const parsed = parseCbeMbReceiptHtml(wrapped);
+        assert.equal(parsed.receiver, "Hailu Beyene Merkebu");
+        assert.equal(
+            normalizeBankReceiptName(parsed.receiver),
+            normalizeBankReceiptName("Hailu Beyene Merkebu")
+        );
     });
 
     it("CBE adapter flags invalid reference", () => {
