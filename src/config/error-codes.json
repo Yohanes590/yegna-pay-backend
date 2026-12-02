@@ -59,12 +59,22 @@
       "code": "YP_13UvWx",
       "message": "Too many requests. Rate limit exceeded",
       "status": 429
+    },
+    "PAYMENT_NOT_FOUND": {
+      "code": "YP_18RsTu",
+      "message": "Payment verification not found",
+      "status": 404
     }
   },
   "APPLICATION_ERRORS": {
     "DUPLICATE_TRANSACTION": {
       "code": "YP_03DeFg",
       "message": "This transaction has already been verified",
+      "status": 409
+    },
+    "PAYMENT_IN_PROGRESS": {
+      "code": "YP_19VwXy",
+      "message": "Verification already in progress for this idempotency key",
       "status": 409
     },
     "INSUFFICIENT_QUOTA": {

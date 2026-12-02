@@ -20,14 +20,6 @@ function isAccountLine(line) {
  */
 export function extractCbeMbReceiptFromText(rawText) {
     const out = {};
-    const inlinePayer = rawText.match(/payer\s*:\s*(.+?)(?=\s+account\s*:)/is);
-    if (inlinePayer?.[1]) {
-        out.payer = inlinePayer[1].replace(/\s+/g, " ").trim();
-    }
-    const inlineReceiver = rawText.match(/receiver\s*:\s*(.+?)(?=\s+account\s*:)/is);
-    if (inlineReceiver?.[1]) {
-        out.receiver = inlineReceiver[1].replace(/\s+/g, " ").trim();
-    }
     const lines = rawText
         .replace(/\r/g, "")
         .split("\n")
@@ -75,6 +67,19 @@ export function extractCbeMbReceiptFromText(rawText) {
         if (dt?.[1])
             out.paymentDateTime = dt[1].replace(/\s+/g, " ").trim();
     }
+    const singleLine = !rawText.includes("\n");
+    if (singleLine) {
+        if (!out.payer) {
+            const inlinePayer = rawText.match(/payer\s*:\s*(.+?)(?=\s+account\s*:)/i);
+            if (inlinePayer?.[1])
+                out.payer = inlinePayer[1].replace(/\s+/g, " ").trim();
+        }
+        if (!out.receiver) {
+            const inlineReceiver = rawText.match(/receiver\s*:\s*(.+?)(?=\s+account\s*:)/i);
+            if (inlineReceiver?.[1])
+                out.receiver = inlineReceiver[1].replace(/\s+/g, " ").trim();
+        }
+    }
     return out;
 }
 export function parseCbeMbReceiptHtml(html) {
@@ -99,7 +104,9 @@ export function parseCbeMbReceiptHtml(html) {
         .map((el) => $(el).text().trim())
         .filter(Boolean)
         .join("\n");
-    const flat = $("body").text().replace(/\s+/g, " ").trim();
+    const flat = blockText.includes("\n")
+        ? blockText
+        : $("body").text().replace(/\s+/g, " ").trim();
     if (/loading receipt/i.test(flat) && flat.length < 400) {
         throw new Error("Mbreciept page did not finish loading receipt content.");
     }

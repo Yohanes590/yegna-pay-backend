@@ -62,6 +62,10 @@ model Projects {
   ProjectBalance String 
   transactions Transaction[]
   qrReceiptImages QrReceiptImage[]
+  verificationIdempotencies VerificationIdempotency[]
+  webhookOutboxes WebhookOutbox[]
+  paymentLifecycles PaymentLifecycle[]
+  paymentAuditLogs PaymentAuditLog[]
   before_expires String?
   receiver_name String?
   /// When true: match receiver name, amount, and eligibility date. When false: amount + duplicate only.
@@ -204,4 +208,63 @@ model Verification {
   updatedAt  DateTime? @updatedAt
 
   @@map("verification")
+}
+
+model VerificationIdempotency {
+  id              String   @id @default(uuid())
+  idempotency_key String   @unique
+  project_id      String
+  transaction_id  String
+  state           String
+  http_status     Int?
+  response_body   Json?
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+  expires_at      DateTime
+  projects        Projects @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  @@index([project_id, transaction_id])
+  @@index([state, updated_at])
+}
+
+model WebhookOutbox {
+  id            String   @id @default(uuid())
+  project_id    String
+  target_url    String
+  payload       Json
+  status        String   @default("pending")
+  attempt_count Int      @default(0)
+  next_retry_at DateTime @default(now())
+  last_error    String?
+  created_at    DateTime @default(now())
+  updated_at    DateTime @updatedAt
+  projects      Projects @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  @@index([status, next_retry_at])
+}
+
+model PaymentLifecycle {
+  id             String   @id @default(uuid())
+  transaction_id String
+  project_id     String
+  state          String
+  metadata       Json?
+  created_at     DateTime @default(now())
+  updated_at     DateTime @updatedAt
+  projects       Projects @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  @@unique([project_id, transaction_id])
+  @@index([state, updated_at])
+}
+
+model PaymentAuditLog {
+  id             String   @id @default(uuid())
+  project_id     String
+  transaction_id String?
+  action         String
+  detail         Json?
+  created_at     DateTime @default(now())
+  projects       Projects @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  @@index([project_id, created_at])
 }

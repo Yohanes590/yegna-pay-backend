@@ -2,7 +2,10 @@ import { Router } from "express";
 import multer from "multer";
 import { prisma } from "../../lib/prisma.js";
 import { ProjectAPIKey } from "../../service/ProjectAPICheck.js";
-import { SendWebHook } from "../../service/webhook-sender.js";
+import { enqueueWebhook } from "../../service/webhook-outbox.js";
+import { claimIdempotencyProcessing, completeIdempotency, getCompletedIdempotency, releaseIdempotency, resolveIdempotencyKey, } from "../../lib/payment/idempotency.js";
+import { upsertPaymentLifecycle } from "../../lib/payment/lifecycle.js";
+import { buildVerifiedSuccessPayload, findExistingBankTransaction, mapTransactionToVerifyData, } from "../../lib/payment/verified-replay.js";
 import { TransactionLogSaved } from "../../service/transaction-services/transaction-log.js";
 import { TransactionIDCheck } from "../../service/transaction-services/transaction-id-check.js";
 import { UserRequestAmount, deductUserRequestCredit } from "../../lib/request-checker.js";
@@ -191,6 +194,17 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
         // Preliminary duplicate check (DB unique constraint on Transaction.transaction_id enforces concurrency safety)
         const transactionIdChecker = await TransactionIDCheck(finalTransactionId);
         if (transactionIdChecker.status === false) {
+            const existingTx = await findExistingBankTransaction(finalTransactionId);
+            if (existingTx && existingTx.projectId === userStatusCheck.id) {
+                const replayData = mapTransactionToVerifyData(existingTx);
+                const replayBody = buildVerifiedSuccessPayload("Transaction already verified (idempotent replay)", replayData);
+                const replayKey = resolveIdempotencyKey(req, userStatusCheck.id, finalTransactionId, price_amount);
+                await completeIdempotency(replayKey, 200, replayBody);
+                await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
+                    replay: true,
+                });
+                return res.status(200).json(replayBody);
+            }
             const LoggedData = {
                 transaction_id: finalTransactionId,
                 event: "DUPLICATED TRANSACTION ID",
@@ -259,137 +273,180 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
             });
             return res.status(errPayload.status).json(errPayload);
         }
-        // 8. Fetch and validate the receipt via the selected bank's reading function
-        const receiptOutcome = await fetchAndNormalizeBankReceipt(finalPlatform, bankConfig, finalTransactionId, finalTransactionUrl || undefined);
-        if (!receiptOutcome.ok) {
-            await recordQrAttempt({
-                projectId: userStatusCheck.id,
-                status: "FAILED",
-                bankName: finalPlatform,
-                extractedTransactionId: finalTransactionId,
-                qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
-                transactionAmount: Number(price_amount),
-                currency: storedCurrency,
-                failureReason: receiptOutcome.message,
-            });
-            const errPayload = buildErrorResponse("BANK_RECEIPT_FETCH_FAILED", {
-                message: receiptOutcome.message,
-                transaction_status: receiptOutcome.transaction_status,
+        const idempotencyKey = resolveIdempotencyKey(req, userStatusCheck.id, finalTransactionId, price_amount);
+        const cachedIdempotency = await getCompletedIdempotency(idempotencyKey);
+        if (cachedIdempotency) {
+            return res.status(cachedIdempotency.http_status).json(cachedIdempotency.response_body);
+        }
+        const idempotencyClaim = await claimIdempotencyProcessing({
+            idempotencyKey,
+            projectId: userStatusCheck.id,
+            transactionId: finalTransactionId,
+        });
+        if (idempotencyClaim === "in_progress") {
+            const errPayload = buildErrorResponse("PAYMENT_IN_PROGRESS", {
+                transaction_status: "PROCESSING",
             });
             return res.status(errPayload.status).json(errPayload);
         }
-        // 9. Verify recipient, amount, date restriction, and persist transaction atomically (unique constraint prevents concurrent duplicates)
-        const verificationMode = userStatusCheck.detail_verification === false ? "payment_only" : "detailed";
-        const verificationResponse = await verifyAndSaveBankTransaction({
-            bankCode: finalPlatform,
-            receipt: receiptOutcome.receipt,
-            expectedReceiverName: userStatusCheck.receiver_name,
-            requestedPriceAmount: price_amount,
-            projectDateRestriction: userStatusCheck.before_expires,
-            transactionId: finalTransactionId,
-            projectId: userStatusCheck.id,
-            currency: storedCurrency,
-            verificationMode,
-        });
-        if (!verificationResponse.success) {
-            if (verificationResponse.isDuplicate) {
-                await TransactionLogSaved({
-                    transaction_id: finalTransactionId,
-                    event: "DUPLICATED TRANSACTION ID",
-                    message: "Concurrent duplicate transaction ID blocked",
-                    transaction_status: "failed",
-                    transaction_bank: finalPlatform,
+        let idempotencyActive = true;
+        let idempotencyCompleted = false;
+        await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "PROCESSING");
+        try {
+            // 8. Fetch and validate the receipt via the selected bank's reading function
+            const receiptOutcome = await fetchAndNormalizeBankReceipt(finalPlatform, bankConfig, finalTransactionId, finalTransactionUrl || undefined);
+            if (!receiptOutcome.ok) {
+                await recordQrAttempt({
+                    projectId: userStatusCheck.id,
+                    status: "FAILED",
+                    bankName: finalPlatform,
+                    extractedTransactionId: finalTransactionId,
+                    qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
+                    transactionAmount: Number(price_amount),
+                    currency: storedCurrency,
+                    failureReason: receiptOutcome.message,
                 });
-                if (userStatusCheck?.user?.id) {
-                    await createNotification({
-                        userId: userStatusCheck.user.id,
-                        type: "security",
-                        title: "Duplicate Transaction Detected",
-                        description: `Transaction ID "${finalTransactionId}" on ${finalPlatform} has already been verified and was rejected.`,
-                        longDetails: `Transaction ID: ${finalTransactionId}\nBank Platform: ${finalPlatform}\nProject: ${userStatusCheck.project_name}\nStatus: REJECTED\nReason: Duplicate transaction ID replay detected.`,
+                const errPayload = buildErrorResponse("BANK_RECEIPT_FETCH_FAILED", {
+                    message: receiptOutcome.message,
+                    transaction_status: receiptOutcome.transaction_status,
+                });
+                return res.status(errPayload.status).json(errPayload);
+            }
+            // 9. Verify recipient, amount, date restriction, and persist transaction atomically (unique constraint prevents concurrent duplicates)
+            const verificationMode = userStatusCheck.detail_verification === false ? "payment_only" : "detailed";
+            const verificationResponse = await verifyAndSaveBankTransaction({
+                bankCode: finalPlatform,
+                receipt: receiptOutcome.receipt,
+                expectedReceiverName: userStatusCheck.receiver_name,
+                requestedPriceAmount: price_amount,
+                projectDateRestriction: userStatusCheck.before_expires,
+                transactionId: finalTransactionId,
+                projectId: userStatusCheck.id,
+                currency: storedCurrency,
+                verificationMode,
+            });
+            if (!verificationResponse.success) {
+                if (verificationResponse.isDuplicate) {
+                    const existingTx = await findExistingBankTransaction(finalTransactionId);
+                    if (existingTx && existingTx.projectId === userStatusCheck.id) {
+                        const replayData = mapTransactionToVerifyData(existingTx);
+                        const replayBody = buildVerifiedSuccessPayload("Transaction already verified (concurrent idempotent replay)", replayData);
+                        await completeIdempotency(idempotencyKey, 200, replayBody);
+                        idempotencyCompleted = true;
+                        await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
+                            replay: true,
+                            concurrent: true,
+                        });
+                        return res.status(200).json(replayBody);
+                    }
+                    await TransactionLogSaved({
+                        transaction_id: finalTransactionId,
+                        event: "DUPLICATED TRANSACTION ID",
+                        message: "Concurrent duplicate transaction ID blocked",
+                        transaction_status: "failed",
+                        transaction_bank: finalPlatform,
                     });
+                    if (userStatusCheck?.user?.id) {
+                        await createNotification({
+                            userId: userStatusCheck.user.id,
+                            type: "security",
+                            title: "Duplicate Transaction Detected",
+                            description: `Transaction ID "${finalTransactionId}" on ${finalPlatform} has already been verified and was rejected.`,
+                            longDetails: `Transaction ID: ${finalTransactionId}\nBank Platform: ${finalPlatform}\nProject: ${userStatusCheck.project_name}\nStatus: REJECTED\nReason: Duplicate transaction ID replay detected.`,
+                        });
+                    }
+                }
+                await recordQrAttempt({
+                    projectId: userStatusCheck.id,
+                    status: "FAILED",
+                    bankName: finalPlatform,
+                    extractedTransactionId: finalTransactionId,
+                    qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
+                    transactionAmount: Number(price_amount),
+                    currency: storedCurrency,
+                    receiptDate: receiptOutcome.receipt.paymentDateTime || null,
+                    failureReason: verificationResponse.message,
+                });
+                const errPayload = buildErrorResponse(verificationResponse.errorKey || "VERIFICATION_FAILED", {
+                    status: verificationResponse.httpStatus,
+                    message: verificationResponse.message,
+                    transaction_status: verificationResponse.status || "FAILED",
+                });
+                return res.status(errPayload.status).json(errPayload);
+            }
+            const deductResult = await deductUserRequestCredit(userIdExtractor.data);
+            if (!deductResult.success) {
+                await recordQrAttempt({
+                    projectId: userStatusCheck.id,
+                    status: "FAILED",
+                    bankName: finalPlatform,
+                    extractedTransactionId: finalTransactionId,
+                    qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
+                    transactionAmount: Number(price_amount),
+                    currency: storedCurrency,
+                    receiptDate: receiptOutcome.receipt.paymentDateTime || null,
+                    failureReason: deductResult.message || "Insufficient verification quota.",
+                });
+                const errPayload = buildErrorResponse("INSUFFICIENT_QUOTA", {
+                    message: deductResult.message || "Insufficient verification quota.",
+                    transaction_status: "FAILED",
+                });
+                return res.status(errPayload.status).json(errPayload);
+            }
+            let receiptImageUrl;
+            let responseData = verificationResponse.data;
+            if (req.file) {
+                const savedQrImage = await recordQrAttempt({
+                    projectId: userStatusCheck.id,
+                    status: "VERIFIED",
+                    bankName: finalPlatform,
+                    extractedTransactionId: finalTransactionId,
+                    qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
+                    transactionAmount: verificationResponse.data?.transaction_amount ?? Number(price_amount),
+                    currency: storedCurrency,
+                    receiptDate: receiptOutcome.receipt.paymentDateTime || null,
+                    verifiedAt: new Date(),
+                });
+                if (savedQrImage?.imageUrl) {
+                    receiptImageUrl = savedQrImage.imageUrl;
+                    responseData = {
+                        ...(verificationResponse.data || {}),
+                        receipt_image_url: receiptImageUrl,
+                    };
                 }
             }
-            await recordQrAttempt({
-                projectId: userStatusCheck.id,
-                status: "FAILED",
-                bankName: finalPlatform,
-                extractedTransactionId: finalTransactionId,
-                qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
-                transactionAmount: Number(price_amount),
-                currency: storedCurrency,
-                receiptDate: receiptOutcome.receipt.paymentDateTime || null,
-                failureReason: verificationResponse.message,
+            const webhook = userStatusCheck.call_back_url;
+            if (webhook) {
+                await enqueueWebhook(userStatusCheck.id, webhook, responseData);
+            }
+            await TransactionLogSaved({
+                transaction_id: finalTransactionId,
+                event: "TRANSACTION COMPLETED!",
+                message: receiptImageUrl
+                    ? `Transaction created successfully [receipt_image: ${receiptImageUrl}]`
+                    : "Transaction created successfully",
+                transaction_status: "success",
+                transaction_bank: finalPlatform,
             });
-            const errPayload = buildErrorResponse(verificationResponse.errorKey || "VERIFICATION_FAILED", {
-                status: verificationResponse.httpStatus,
+            const successBody = {
+                status: 200,
+                success: true,
+                transaction_status: "VERIFIED",
                 message: verificationResponse.message,
-                transaction_status: verificationResponse.status || "FAILED",
-            });
-            return res.status(errPayload.status).json(errPayload);
+                ...(receiptImageUrl ? { receipt_image_url: receiptImageUrl } : {}),
+                data: responseData,
+            };
+            await completeIdempotency(idempotencyKey, 200, successBody);
+            idempotencyCompleted = true;
+            await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS");
+            return res.status(200).json(successBody);
         }
-        const deductResult = await deductUserRequestCredit(userIdExtractor.data);
-        if (!deductResult.success) {
-            await recordQrAttempt({
-                projectId: userStatusCheck.id,
-                status: "FAILED",
-                bankName: finalPlatform,
-                extractedTransactionId: finalTransactionId,
-                qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
-                transactionAmount: Number(price_amount),
-                currency: storedCurrency,
-                receiptDate: receiptOutcome.receipt.paymentDateTime || null,
-                failureReason: deductResult.message || "Insufficient verification quota.",
-            });
-            const errPayload = buildErrorResponse("INSUFFICIENT_QUOTA", {
-                message: deductResult.message || "Insufficient verification quota.",
-                transaction_status: "FAILED",
-            });
-            return res.status(errPayload.status).json(errPayload);
-        }
-        let receiptImageUrl;
-        let responseData = verificationResponse.data;
-        if (req.file) {
-            const savedQrImage = await recordQrAttempt({
-                projectId: userStatusCheck.id,
-                status: "VERIFIED",
-                bankName: finalPlatform,
-                extractedTransactionId: finalTransactionId,
-                qrContent: typeof effectiveTransactionId === "string" ? effectiveTransactionId : null,
-                transactionAmount: verificationResponse.data?.transaction_amount ?? Number(price_amount),
-                currency: storedCurrency,
-                receiptDate: receiptOutcome.receipt.paymentDateTime || null,
-                verifiedAt: new Date(),
-            });
-            if (savedQrImage?.imageUrl) {
-                receiptImageUrl = savedQrImage.imageUrl;
-                responseData = {
-                    ...(verificationResponse.data || {}),
-                    receipt_image_url: receiptImageUrl,
-                };
+        finally {
+            if (idempotencyActive && !idempotencyCompleted) {
+                await releaseIdempotency(idempotencyKey);
+                await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "FAILED").catch(() => undefined);
             }
         }
-        const webhook = userStatusCheck.call_back_url;
-        if (webhook) {
-            SendWebHook(webhook, responseData);
-        }
-        await TransactionLogSaved({
-            transaction_id: finalTransactionId,
-            event: "TRANSACTION COMPLETED!",
-            message: receiptImageUrl
-                ? `Transaction created successfully [receipt_image: ${receiptImageUrl}]`
-                : "Transaction created successfully",
-            transaction_status: "success",
-            transaction_bank: finalPlatform,
-        });
-        return res.status(200).json({
-            status: 200,
-            success: true,
-            transaction_status: "VERIFIED",
-            message: verificationResponse.message,
-            ...(receiptImageUrl ? { receipt_image_url: receiptImageUrl } : {}),
-            data: responseData,
-        });
     }
     catch (error) {
         return next(error);

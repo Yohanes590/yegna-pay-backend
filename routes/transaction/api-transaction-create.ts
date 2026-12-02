@@ -2,7 +2,20 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import multer from "multer";
 import { prisma } from "../../lib/prisma.js";
 import { ProjectAPIKey } from "../../service/ProjectAPICheck.js";
-import { SendWebHook } from "../../service/webhook-sender.js";
+import { enqueueWebhook } from "../../service/webhook-outbox.js";
+import {
+    claimIdempotencyProcessing,
+    completeIdempotency,
+    getCompletedIdempotency,
+    releaseIdempotency,
+    resolveIdempotencyKey,
+} from "../../lib/payment/idempotency.js";
+import { upsertPaymentLifecycle } from "../../lib/payment/lifecycle.js";
+import {
+    buildVerifiedSuccessPayload,
+    findExistingBankTransaction,
+    mapTransactionToVerifyData,
+} from "../../lib/payment/verified-replay.js";
 import { TransactionLogSaved } from "../../service/transaction-services/transaction-log.js";
 import { TransactionIDCheck } from "../../service/transaction-services/transaction-id-check.js";
 import { UserRequestAmount, deductUserRequestCredit } from "../../lib/request-checker.js";
@@ -254,6 +267,26 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
         // Preliminary duplicate check (DB unique constraint on Transaction.transaction_id enforces concurrency safety)
         const transactionIdChecker = await TransactionIDCheck(finalTransactionId);
         if (transactionIdChecker.status === false) {
+            const existingTx = await findExistingBankTransaction(finalTransactionId);
+            if (existingTx && existingTx.projectId === userStatusCheck.id) {
+                const replayData = mapTransactionToVerifyData(existingTx);
+                const replayBody = buildVerifiedSuccessPayload(
+                    "Transaction already verified (idempotent replay)",
+                    replayData as Record<string, unknown>
+                );
+                const replayKey = resolveIdempotencyKey(
+                    req,
+                    userStatusCheck.id,
+                    finalTransactionId,
+                    price_amount
+                );
+                await completeIdempotency(replayKey, 200, replayBody as Record<string, unknown>);
+                await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
+                    replay: true,
+                });
+                return res.status(200).json(replayBody);
+            }
+
             const LoggedData = {
                 transaction_id: finalTransactionId,
                 event: "DUPLICATED TRANSACTION ID",
@@ -326,6 +359,34 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
             return res.status(errPayload.status).json(errPayload);
         }
 
+        const idempotencyKey = resolveIdempotencyKey(
+            req,
+            userStatusCheck.id,
+            finalTransactionId,
+            price_amount
+        );
+        const cachedIdempotency = await getCompletedIdempotency(idempotencyKey);
+        if (cachedIdempotency) {
+            return res.status(cachedIdempotency.http_status).json(cachedIdempotency.response_body);
+        }
+
+        const idempotencyClaim = await claimIdempotencyProcessing({
+            idempotencyKey,
+            projectId: userStatusCheck.id,
+            transactionId: finalTransactionId,
+        });
+        if (idempotencyClaim === "in_progress") {
+            const errPayload = buildErrorResponse("PAYMENT_IN_PROGRESS", {
+                transaction_status: "PROCESSING",
+            });
+            return res.status(errPayload.status).json(errPayload);
+        }
+
+        let idempotencyActive = true;
+        let idempotencyCompleted = false;
+        await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "PROCESSING");
+
+        try {
         // 8. Fetch and validate the receipt via the selected bank's reading function
         const receiptOutcome = await fetchAndNormalizeBankReceipt(
             finalPlatform,
@@ -370,6 +431,22 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
 
         if (!verificationResponse.success) {
             if (verificationResponse.isDuplicate) {
+                const existingTx = await findExistingBankTransaction(finalTransactionId);
+                if (existingTx && existingTx.projectId === userStatusCheck.id) {
+                    const replayData = mapTransactionToVerifyData(existingTx);
+                    const replayBody = buildVerifiedSuccessPayload(
+                        "Transaction already verified (concurrent idempotent replay)",
+                        replayData as Record<string, unknown>
+                    );
+                    await completeIdempotency(idempotencyKey, 200, replayBody as Record<string, unknown>);
+                    idempotencyCompleted = true;
+                    await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
+                        replay: true,
+                        concurrent: true,
+                    });
+                    return res.status(200).json(replayBody);
+                }
+
                 await TransactionLogSaved({
                     transaction_id: finalTransactionId,
                     event: "DUPLICATED TRANSACTION ID",
@@ -458,7 +535,7 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
 
         const webhook = userStatusCheck.call_back_url;
         if (webhook) {
-            SendWebHook(webhook, responseData);
+            await enqueueWebhook(userStatusCheck.id, webhook, responseData as Record<string, unknown>);
         }
 
         await TransactionLogSaved({
@@ -471,14 +548,28 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
             transaction_bank: finalPlatform,
         });
 
-        return res.status(200).json({
+        const successBody = {
             status: 200,
             success: true,
             transaction_status: "VERIFIED",
             message: verificationResponse.message,
             ...(receiptImageUrl ? { receipt_image_url: receiptImageUrl } : {}),
             data: responseData,
-        });
+        };
+
+        await completeIdempotency(idempotencyKey, 200, successBody as Record<string, unknown>);
+        idempotencyCompleted = true;
+        await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS");
+
+        return res.status(200).json(successBody);
+        } finally {
+            if (idempotencyActive && !idempotencyCompleted) {
+                await releaseIdempotency(idempotencyKey);
+                await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "FAILED").catch(
+                    () => undefined
+                );
+            }
+        }
     } catch (error: any) {
         return next(error);
     }

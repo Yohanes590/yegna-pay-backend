@@ -11,6 +11,8 @@ import verifyToken from "./routes/auth/auth-verify-token.js"
 import googleCallback from "./routes/google-callback.js"
 import userCreate from "./routes/user/user-create-project.js"
 import transactionCreate from "./routes/transaction/api-transaction-create.js"
+import paymentStatus from "./routes/payment/payment-status.js"
+import { TransactionApiRateLimiter } from "./middlewares/transaction-rate.limit.js"
 import login from "./routes/auth/login.js"
 import githubCallback from "./routes/github-callback.js"
 import { errorMiddleware } from "./middlewares/error.middleware.js"
@@ -54,7 +56,14 @@ const defaultCors = cors(corsOptions)
 const transactionCreateCors = cors({
     origin: "*",
     methods: ["POST", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-api-key", "X-Requested-With", "Accept"]
+    allowedHeaders: [
+        "Content-Type",
+        "Authorization",
+        "x-api-key",
+        "X-Requested-With",
+        "Accept",
+        "Idempotency-Key",
+    ],
 })
 
 app.use((req, res, next) => {
@@ -156,7 +165,8 @@ app.use("/api/user/notifications", notificationsRouter)
 app.use("/user/notifications", notificationsRouter)
 // user related route //
 
-app.use("/api/transaction-create", transactionCreate)
+app.use("/api/payment/status", paymentStatus)
+app.use("/api/transaction-create", TransactionApiRateLimiter, transactionCreate)
 app.use(errorMiddleware)
 
 
