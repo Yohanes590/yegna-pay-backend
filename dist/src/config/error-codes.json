@@ -88,12 +88,12 @@
       "status": 400
     },
     "INVALID_RECEIPT_DATE": {
-      "code": "YP_18RsTu",
+      "code": "YP_24PqRs",
       "message": "Could not read valid payment date from receipt",
       "status": 400
     },
     "TRANSACTION_DATE_EXPIRED": {
-      "code": "YP_19VwXy",
+      "code": "YP_25StUv",
       "message": "Transaction date is outside the allowed verification period",
       "status": 400
     },
