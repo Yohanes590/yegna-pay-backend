@@ -1,0 +1,10 @@
+# Reference for Dokploy: container must expose the same port Node listens on.
+services:
+  yegna-pay-backend:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      HOST: "0.0.0.0"
+    ports:
+      - "4000:4000"

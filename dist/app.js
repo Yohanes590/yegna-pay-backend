@@ -9,9 +9,9 @@ import authCheck from "./routes/auth/auth-check.js";
 import verifyToken from "./routes/auth/auth-verify-token.js";
 import googleCallback from "./routes/google-callback.js";
 import userCreate from "./routes/user/user-create-project.js";
-import transactionCreate from "./routes/transaction/api-transaction-create.js";
 import paymentStatus from "./routes/payment/payment-status.js";
 import { TransactionApiRateLimiter } from "./middlewares/transaction-rate.limit.js";
+import { lazyRouter } from "./lib/lazy-router.js";
 import login from "./routes/auth/login.js";
 import githubCallback from "./routes/github-callback.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
@@ -154,7 +154,7 @@ app.use("/api/user/notifications", notificationsRouter);
 app.use("/user/notifications", notificationsRouter);
 // user related route //
 app.use("/api/payment/status", paymentStatus);
-app.use("/api/transaction-create", TransactionApiRateLimiter, transactionCreate);
+app.use("/api/transaction-create", TransactionApiRateLimiter, lazyRouter(() => import("./routes/transaction/api-transaction-create.js")));
 app.use(errorMiddleware);
 export default app;
 //# sourceMappingURL=app.js.map
