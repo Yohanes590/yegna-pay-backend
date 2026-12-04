@@ -2,8 +2,9 @@ import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 import pg from "pg";
+import { resolveRuntimeDatabaseUrl } from "./database-url.js";
 
-const connectionString = `${process.env.DATABASE_URL}`;
+const connectionString = resolveRuntimeDatabaseUrl();
 
 const pool = new pg.Pool({
     connectionString,

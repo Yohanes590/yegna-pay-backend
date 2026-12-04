@@ -2,7 +2,8 @@ import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 import pg from "pg";
-const connectionString = `${process.env.DATABASE_URL}`;
+import { resolveRuntimeDatabaseUrl } from "./database-url.js";
+const connectionString = resolveRuntimeDatabaseUrl();
 const pool = new pg.Pool({
     connectionString,
     max: Number(process.env.PG_POOL_MAX || "20"),
