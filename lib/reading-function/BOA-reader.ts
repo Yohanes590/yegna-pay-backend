@@ -1,5 +1,5 @@
-import { chromium } from "playwright";
 import * as cheerio from "cheerio";
+import { launchPlaywrightBrowser } from "../playwright-launch.js";
 
 export interface BOAReceiptData {
     transferredAmount?: string;
@@ -51,27 +51,6 @@ function parseBOAReceipt(htmlContent: string): BOAReceiptData {
     return result;
 }
 
-async function launchBrowser() {
-    const defaultArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'];
-
-    // 1. Try system Google Chrome
-    try {
-        return await chromium.launch({ channel: 'chrome', headless: true, args: defaultArgs });
-    } catch {
-        // Fallback to next option
-    }
-
-    // 2. Try system Microsoft Edge
-    try {
-        return await chromium.launch({ channel: 'msedge', headless: true, args: defaultArgs });
-    } catch {
-        // Fallback to next option
-    }
-
-    // 3. Fallback to default Playwright chromium binary
-    return await chromium.launch({ headless: true, args: defaultArgs });
-}
-
 export async function BOAReadingPDF(transactionData: { transaction_id: string; transaction_url?: string }): Promise<BOAReceiptData> {
     const rawDomain = process.env.BOA_DOMAIN || "https://cs.bankofabyssinia.com/";
     const normalizedDomain = rawDomain.endsWith("/") ? rawDomain : `${rawDomain}/`;
@@ -83,7 +62,7 @@ export async function BOAReadingPDF(transactionData: { transaction_id: string; t
         boa_link = `${normalizedDomain}slip/?trx=${transactionData.transaction_id.replace(/^\?trx=/i, "")}`;
     }
 
-    const browser = await launchBrowser();
+    const browser = await launchPlaywrightBrowser();
 
     try {
         const context = await browser.newContext({

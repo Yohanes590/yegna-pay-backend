@@ -1,5 +1,5 @@
-import { chromium } from "playwright";
 import * as cheerio from "cheerio";
+import { launchPlaywrightBrowser } from "../playwright-launch.js";
 export function parseAwashReceipt(htmlContent) {
     const $ = cheerio.load(htmlContent);
     const result = {};
@@ -123,25 +123,6 @@ export function parseAwashReceipt(htmlContent) {
     }
     return result;
 }
-async function launchBrowser() {
-    const defaultArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'];
-    // 1. Try system Google Chrome
-    try {
-        return await chromium.launch({ channel: 'chrome', headless: true, args: defaultArgs });
-    }
-    catch {
-        // Fallback to next option
-    }
-    // 2. Try system Microsoft Edge
-    try {
-        return await chromium.launch({ channel: 'msedge', headless: true, args: defaultArgs });
-    }
-    catch {
-        // Fallback to next option
-    }
-    // 3. Fallback to default Playwright chromium binary
-    return await chromium.launch({ headless: true, args: defaultArgs });
-}
 export async function AwashbankReader(transactionData) {
     const rawDomain = process.env.AWASH_DOMAIN || "https://awashpay.awashbank.com:8225/";
     const normalizedDomain = rawDomain.endsWith("/") ? rawDomain : `${rawDomain}/`;
@@ -162,7 +143,7 @@ export async function AwashbankReader(transactionData) {
             awashLink = `${normalizedDomain}${transactionData.transaction_id.replace(/^\//, "")}`;
         }
     }
-    const browser = await launchBrowser();
+    const browser = await launchPlaywrightBrowser();
     try {
         const context = await browser.newContext({
             userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"

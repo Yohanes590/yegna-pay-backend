@@ -1,6 +1,6 @@
 import axios from "axios";
 import * as cheerio from "cheerio";
-import { chromium } from "playwright";
+import { launchPlaywrightBrowser } from "../../../lib/playwright-launch.js";
 import { assertSafeBankFetchUrl } from "../ssrf-guard.js";
 import { bankConcurrency } from "../concurrency.js";
 import { verificationLog } from "../structured-logger.js";
@@ -28,25 +28,11 @@ export async function fetchHtmlViaHttp(url, allowedHostname) {
         return html;
     });
 }
-async function launchBrowser() {
-    const defaultArgs = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"];
-    try {
-        return await chromium.launch({ channel: "chrome", headless: true, args: defaultArgs });
-    }
-    catch {
-        try {
-            return await chromium.launch({ channel: "msedge", headless: true, args: defaultArgs });
-        }
-        catch {
-            return await chromium.launch({ headless: true, args: defaultArgs });
-        }
-    }
-}
 export async function fetchHtmlViaBrowser(url, allowedHostname) {
     return bankConcurrency.browser.run(async () => {
         const safeUrl = await assertSafeBankFetchUrl(url, allowedHostname);
         verificationLog.debug("web_browser_fetch_start", { host: safeUrl.hostname });
-        const browser = await launchBrowser();
+        const browser = await launchPlaywrightBrowser();
         try {
             const context = await browser.newContext({
                 userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
