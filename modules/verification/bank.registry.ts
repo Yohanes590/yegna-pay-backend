@@ -14,19 +14,19 @@ import { resolveAdapter } from "./adapters/index.js";
 import { verificationLog } from "./structured-logger.js";
 
 function resolveBanksConfigPath(): string {
-    const relativeToModule = path.join(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "../../config/banks.json"
-    );
-    if (existsSync(relativeToModule)) {
-        return relativeToModule;
-    }
-    const fromCwd = path.join(process.cwd(), "config", "banks.json");
-    if (existsSync(fromCwd)) {
-        return fromCwd;
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+        path.join(moduleDir, "../../../config/banks.json"),
+        path.join(moduleDir, "../../config/banks.json"),
+        path.join(process.cwd(), "config", "banks.json"),
+    ];
+    for (const candidate of candidates) {
+        if (existsSync(candidate)) {
+            return candidate;
+        }
     }
     throw new Error(
-        `banks.json not found (tried ${relativeToModule} and ${fromCwd}). Ensure config/ is deployed beside dist/.`
+        `banks.json not found (tried ${candidates.join(", ")}). Ensure config/ is deployed with the app.`
     );
 }
 

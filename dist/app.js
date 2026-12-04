@@ -27,6 +27,10 @@ import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js";
 // ------------------------------- //
 const app = Express();
 app.set('trust proxy', 1);
+// Plain health probe for reverse proxies (no DB, no rate limit)
+app.get("/health", (_req, res) => {
+    res.status(200).json({ ok: true, service: "yegna-pay-backend" });
+});
 const clientUrl = getPrimaryClientUrl();
 const corsOptions = {
     origin: (origin, callback) => {

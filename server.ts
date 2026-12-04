@@ -1,13 +1,38 @@
 import "dotenv/config";
-import app from "./app.js";
 import dns from "node:dns";
-import { prisma } from "./lib/prisma.js";
-import { startWebhookOutboxWorker } from "./service/webhook-outbox.js";
+
 dns.setDefaultResultOrder("ipv4first");
 
 const PORT = Number(process.env.PORT) || 4000;
+const HOST = (process.env.HOST || "0.0.0.0").trim() || "0.0.0.0";
 
-app.listen(PORT, async () => {
-    console.log(`the type script server started on ${PORT}`);
-    startWebhookOutboxWorker();
-});  
+async function bootstrap() {
+    try {
+        const { default: app } = await import("./app.js");
+        const { startWebhookOutboxWorker } = await import("./service/webhook-outbox.js");
+
+        const server = app.listen(PORT, HOST, () => {
+            console.log(
+                `[boot] listening on http://${HOST}:${PORT} (NODE_ENV=${process.env.NODE_ENV || "development"})`
+            );
+
+            if (!process.env.DATABASE_URL?.trim()) {
+                console.error("[boot] WARNING: DATABASE_URL is not set.");
+            }
+
+            if (process.env.WEBHOOK_OUTBOX_WORKER !== "false") {
+                startWebhookOutboxWorker();
+            }
+        });
+
+        server.on("error", (err: NodeJS.ErrnoException) => {
+            console.error("[boot] listen failed:", err.code || err.message);
+            process.exit(1);
+        });
+    } catch (err) {
+        console.error("[boot] fatal startup error:", err);
+        process.exit(1);
+    }
+}
+
+bootstrap();

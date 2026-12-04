@@ -29,9 +29,20 @@ export async function enqueueWebhook(
     });
 }
 
+function isMissingWebhookTableError(err: unknown): boolean {
+    if (err && typeof err === "object" && "code" in err) {
+        const code = String((err as { code?: string }).code);
+        if (code === "P2021") return true;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return /webhookoutbox|does not exist/i.test(message);
+}
+
 export async function processWebhookOutboxBatch() {
     const now = new Date();
-    const pending = await prisma.webhookOutbox.findMany({
+    let pending;
+    try {
+        pending = await prisma.webhookOutbox.findMany({
         where: {
             status: { in: ["pending", "failed"] },
             attempt_count: { lt: MAX_ATTEMPTS },
@@ -39,7 +50,14 @@ export async function processWebhookOutboxBatch() {
         },
         orderBy: { next_retry_at: "asc" },
         take: BATCH_SIZE,
-    });
+        });
+    } catch (err) {
+        if (isMissingWebhookTableError(err)) {
+            console.warn("[WebhookOutbox] table missing — run prisma db push; worker idle.");
+            return;
+        }
+        throw err;
+    }
 
     for (const row of pending) {
         await prisma.webhookOutbox.update({

@@ -45,6 +45,7 @@ COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma/client ./node_modules/@prisma/client
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/config ./config
+COPY --from=builder /app/config ./dist/config
 COPY package.json error-page.html ./
 COPY prisma ./prisma
 COPY src ./src
@@ -58,5 +59,8 @@ RUN ./node_modules/.bin/playwright install --with-deps chromium \
 USER node
 
 EXPOSE 4000
+
+HEALTHCHECK --interval=30s --timeout=8s --start-period=90s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4000)+'/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "dist/server.js"]
