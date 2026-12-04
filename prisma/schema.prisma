@@ -268,3 +268,9 @@ model PaymentAuditLog {
 
   @@index([project_id, created_at])
 }
+
+model PlatformSetting {
+  key        String   @id
+  value      Json
+  updated_at DateTime @updatedAt
+}

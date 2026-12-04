@@ -25,6 +25,7 @@ import qrImagesRouter from "./routes/user/qr-images.js"
 import notificationsRouter from "./routes/user/notifications.js"
 import publicConfigRouter from "./routes/config/public.js"
 import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js"
+import { maintenanceMiddleware } from "./middlewares/maintenance.middleware.js"
 // ------------------------------- //
 
 
@@ -131,6 +132,8 @@ app.all(["/api/auth", "/api/auth/*splat"], defaultCors, (req, res) => authHandle
 
 app.use(Express.json())
 app.use(Express.urlencoded({ extended: true }))
+
+app.use(maintenanceMiddleware)
 
 app.use(RateLimiter)
 app.get("/", (req, res) => {
