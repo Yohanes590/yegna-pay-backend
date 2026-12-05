@@ -49,17 +49,26 @@ function frontendBaseUrl() {
     return cleaned || "https://yegnapay.com"
 }
 
+let dbPingCache: { at: number; value: LiveHealthSnapshot["database"] } | null = null
+const DB_PING_MS = 30_000
+
 async function pingDatabase() {
+    const now = Date.now()
+    if (dbPingCache && now - dbPingCache.at < DB_PING_MS) return dbPingCache.value
     const started = Date.now()
     try {
         await prisma.$queryRaw`SELECT 1`
-        return { ok: true, latencyMs: Date.now() - started, message: "Connected" }
+        const value = { ok: true, latencyMs: Date.now() - started, message: "Connected" }
+        dbPingCache = { at: now, value }
+        return value
     } catch (error: unknown) {
-        return {
+        const value = {
             ok: false,
             latencyMs: Date.now() - started,
             message: error instanceof Error ? error.message : "Database unreachable",
         }
+        dbPingCache = { at: now, value }
+        return value
     }
 }
 
@@ -116,7 +125,7 @@ async function probeFrontend(): Promise<ProbeSlice> {
 }
 
 const cache = new Map<string, { at: number; value: LiveHealthSnapshot }>()
-const CACHE_MS = 900
+const CACHE_MS = 8_000
 
 export async function collectLiveHealth(options?: { includeFrontend?: boolean }): Promise<LiveHealthSnapshot> {
     const includeFrontend = options?.includeFrontend !== false

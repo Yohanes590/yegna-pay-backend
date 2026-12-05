@@ -14,10 +14,11 @@ async function bootstrap() {
         const { default: app } = await import("./app.js");
         const { startWebhookOutboxWorker } = await import("./service/webhook-outbox.js");
         const { createServer } = await import("node:http");
-        const { attachHealthSocket } = await import("./lib/health-socket.js");
+        const { attachHealthSocket, attachDashboardSocket } = await import("./lib/health-socket.js");
 
         const server = createServer(app);
         attachHealthSocket(server);
+        attachDashboardSocket(server);
 
         server.listen(PORT, HOST, () => {
             console.log(

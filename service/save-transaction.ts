@@ -1,5 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import { Prisma } from "@prisma/client";
+import { noteDashboardPayment } from "../lib/live-dashboard.js";
 
 export interface SaveTransactionResult {
     message: string;
@@ -27,7 +28,7 @@ export async function SaveTransactionData(
     projectID: string
 ): Promise<SaveTransactionResult> {
     try {
-        await prisma.transaction.create({
+        const created = await prisma.transaction.create({
             data: {
                 transaction_amount: transactionData.transaction_amount,
                 transaction_id: String(transactionData.transaction_id),
@@ -39,6 +40,28 @@ export async function SaveTransactionData(
                 risk_score: transactionData.risk_score,
                 projectId: projectID,
             },
+            select: {
+                transaction_id: true,
+                transaction_amount: true,
+                transaction_status: true,
+                risk_score: true,
+                created_at: true,
+                projects: {
+                    select: {
+                        project_name: true,
+                        user: { select: { full_name: true } },
+                    },
+                },
+            },
+        });
+        noteDashboardPayment({
+            transaction_id: created.transaction_id,
+            amount: Number(created.transaction_amount),
+            status: created.transaction_status,
+            risk_score: created.risk_score,
+            merchant: created.projects?.user?.full_name || "",
+            project: created.projects?.project_name || "",
+            created_at: created.created_at,
         });
 
         return { message: "success", success: true };
