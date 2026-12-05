@@ -15,7 +15,6 @@ export function attachHealthSocket(server: HttpServer) {
     const wss = new WebSocketServer({
         server,
         path: "/ws/health",
-        verifyClient: (info) => originAllowed(info.req),
     })
     const alive = new WeakMap<WebSocket, boolean>()
     let ticking = false
@@ -36,7 +35,11 @@ export function attachHealthSocket(server: HttpServer) {
         }
     }
 
-    wss.on("connection", (socket) => {
+    wss.on("connection", (socket: WebSocket, request: IncomingMessage) => {
+        if (!originAllowed(request)) {
+            socket.close(1008, "origin not allowed")
+            return
+        }
         alive.set(socket, true)
         socket.on("pong", () => alive.set(socket, true))
         socket.on("close", () => alive.delete(socket))
