@@ -1,12 +1,26 @@
 import "dotenv/config";
 
+function parseEnvOriginsFrom(...values: (string | undefined)[]): string[] {
+    return values
+        .flatMap((value) => (value || "").split(","))
+        .map((u) => u.trim().replace(/\/+$/, ""))
+        .filter(Boolean);
+}
+
 const STATIC_ORIGINS = [
     "http://localhost:3000",
+    "http://localhost:3001",
     "https://admin-yegna-pay.vercel.app",
     "https://yegna-pay.vercel.app",
     "https://yegnapay.com",
     "https://www.yegnapay.com",
 ];
+
+const STATIC_ADMIN_URLS = parseEnvOriginsFrom(
+    process.env.ADMIN_FRONTEND_URL,
+    process.env.SUPER_ADMIN_URL,
+    process.env.YEGNAPAY_ADMIN_URL
+);
 
 function parseEnvOrigins(): string[] {
     const fromClient = (process.env.CLIENT_URL || "")
@@ -21,7 +35,7 @@ function parseEnvOrigins(): string[] {
 }
 
 export function getTrustedOrigins(): string[] {
-    return Array.from(new Set([...parseEnvOrigins(), ...STATIC_ORIGINS, "https://*.vercel.app"]));
+    return Array.from(new Set([...parseEnvOrigins(), ...STATIC_ADMIN_URLS, ...STATIC_ORIGINS, "https://*.vercel.app"]));
 }
 
 function hostnameAllowed(hostname: string): boolean {
