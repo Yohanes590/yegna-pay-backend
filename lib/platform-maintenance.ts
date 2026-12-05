@@ -1,6 +1,6 @@
 import { prisma } from "./prisma.js";
 
-const CACHE_MS = 4_000;
+const CACHE_MS = 1_500;
 let cached: { enabled: boolean; at: number } | null = null;
 
 export function clearMaintenanceCache() {
