@@ -13,8 +13,13 @@ async function bootstrap() {
     try {
         const { default: app } = await import("./app.js");
         const { startWebhookOutboxWorker } = await import("./service/webhook-outbox.js");
+        const { createServer } = await import("node:http");
+        const { attachHealthSocket } = await import("./lib/health-socket.js");
 
-        const server = app.listen(PORT, HOST, () => {
+        const server = createServer(app);
+        attachHealthSocket(server);
+
+        server.listen(PORT, HOST, () => {
             console.log(
                 `[boot] listening on http://${HOST}:${PORT} (NODE_ENV=${process.env.NODE_ENV || "development"}) — map Dokploy/Traefik to this port`
             );

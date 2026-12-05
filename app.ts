@@ -26,16 +26,22 @@ import notificationsRouter from "./routes/user/notifications.js"
 import publicConfigRouter from "./routes/config/public.js"
 import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js"
 import { maintenanceMiddleware } from "./middlewares/maintenance.middleware.js"
+import { collectLiveHealth } from "./lib/live-health.js"
 // ------------------------------- //
 
 
 const app = Express()
 app.set('trust proxy', 1)
 
-// Plain health probe for reverse proxies (no DB, no rate limit)
-app.get("/health", (_req, res) => {
-    res.status(200).json({ ok: true, service: "yegna-pay-backend" });
-});
+// Liveness stays 200 for reverse proxies; body includes live DB and process stats.
+app.get("/health", async (_req, res) => {
+    try {
+        const snapshot = await collectLiveHealth({ includeFrontend: false })
+        res.status(200).json(snapshot)
+    } catch {
+        res.status(200).json({ ok: false, service: "yegna-pay-backend" })
+    }
+})
 
 const clientUrl = getPrimaryClientUrl()
 

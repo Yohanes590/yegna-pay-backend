@@ -6,7 +6,7 @@ function normalizedPath(req: Request): string {
 }
 
 function isExempt(path: string): boolean {
-    if (path === "/health") return true;
+    if (path === "/health" || path === "/ws/health") return true;
     if (path === "/api/config/public" || path === "/config/public") return true;
     return false;
 }
