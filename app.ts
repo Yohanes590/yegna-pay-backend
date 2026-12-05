@@ -27,6 +27,7 @@ import publicConfigRouter from "./routes/config/public.js"
 import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js"
 import { maintenanceMiddleware } from "./middlewares/maintenance.middleware.js"
 import { collectLiveHealth } from "./lib/live-health.js"
+import { allowLiveCors, attachLiveHttpStreams } from "./lib/live-sse.js"
 // ------------------------------- //
 
 
@@ -34,7 +35,12 @@ const app = Express()
 app.set('trust proxy', 1)
 
 // Liveness stays 200 for reverse proxies; body includes live DB and process stats.
+app.options("/health", (_req, res) => {
+    allowLiveCors(res)
+    res.status(204).end()
+})
 app.get("/health", async (_req, res) => {
+    allowLiveCors(res)
     try {
         const snapshot = await collectLiveHealth({ includeFrontend: false })
         res.status(200).json(snapshot)
@@ -42,6 +48,7 @@ app.get("/health", async (_req, res) => {
         res.status(200).json({ ok: false, service: "yegna-pay-backend" })
     }
 })
+attachLiveHttpStreams(app)
 
 const clientUrl = getPrimaryClientUrl()
 

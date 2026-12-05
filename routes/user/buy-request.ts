@@ -7,6 +7,12 @@ import { getBillingConfig } from "../../lib/billing-config.js";
 import { getBankConfig, normalizeBankIdentifier } from "../../lib/bank-registry.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 import { createNotification } from "../../lib/notification-service.js";
+import { Prisma } from "@prisma/client";
+import {
+    isReceiptReferenceClaimed,
+    normalizeReceiptReference,
+    transactionIdVariants,
+} from "../../lib/payment/receipt-guard.js";
 import {
     normalizeBankReceiptName,
     parseNumericAmount,
@@ -174,22 +180,15 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
         }
 
         // 2. Prevent reuse of already claimed transaction ID (anti-replay check)
+        const idVariants = transactionIdVariants(cleanTransactionId, rawTxInput);
         const [existingRevenue, existingTransaction] = await Promise.all([
             prisma.revenue.findFirst({
-                where: {
-                    OR: [
-                        { id: cleanTransactionId },
-                        { id: rawTxInput }
-                    ]
-                }
+                where: { id: { in: idVariants } },
+                select: { id: true },
             }),
             prisma.transaction.findFirst({
-                where: {
-                    OR: [
-                        { transaction_id: cleanTransactionId },
-                        { transaction_id: rawTxInput }
-                    ]
-                }
+                where: { transaction_id: { in: idVariants } },
+                select: { id: true },
             })
         ]);
 
@@ -217,6 +216,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
         let receiverNameOnReceipt: string | null = null;
         let receiverAccountOnReceipt: string | null = null;
         let receiptStatus: string | null = null;
+        let receiptReference: string | null = null;
 
         if (paymentPlatform === "AWAS_BANK") {
             let awashReceipt: any;
@@ -247,6 +247,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
             receiverAccountOnReceipt = awashReceipt.receiverAccount || null;
             receiptStatus = awashReceipt.status || null;
             payerName = awashReceipt.senderName || payerName;
+            receiptReference = awashReceipt.transactionReference || null;
 
         } else if (paymentPlatform === "BOA") {
             let boaReceipt: any;
@@ -277,6 +278,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
             receiverAccountOnReceipt = boaReceipt.receiverAccount || null;
             receiptStatus = boaReceipt.status || null;
             payerName = boaReceipt.senderName || payerName;
+            receiptReference = boaReceipt.transactionReference || null;
 
         } else {
             // CBE
@@ -314,6 +316,33 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
             receiptDateStr = cbeReceipt.extractedData.paymentDateTime || null;
             receiverNameOnReceipt = cbeReceipt.extractedData.receiver || null;
             payerName = cbeReceipt.extractedData.payer || payerName;
+            receiptReference = cbeReceipt.extractedData.referenceNo || null;
+        }
+
+        // 3b. The same bank payment may arrive via a different link or ID spelling
+        const normalizedReference = normalizeReceiptReference(receiptReference);
+        if (normalizedReference) {
+            const [refRevenue, refClaimed] = await Promise.all([
+                prisma.revenue.findFirst({
+                    where: { id: { in: transactionIdVariants(normalizedReference) } },
+                    select: { id: true },
+                }),
+                isReceiptReferenceClaimed(normalizedReference),
+            ]);
+            if (refRevenue || refClaimed) {
+                await createNotification({
+                    userId: user.id,
+                    type: "security",
+                    title: "Duplicate Transaction Detected",
+                    description: `Bank reference "${normalizedReference}" has already been verified or used.`,
+                    longDetails: `Anti-replay blocked reuse of bank reference ${normalizedReference} (submitted as ${cleanTransactionId}). A receipt can only be used once.`
+                });
+                return res.status(400).json({
+                    status: 400,
+                    success: false,
+                    message: "Duplicate payment transaction! This receipt has already been verified or used."
+                });
+            }
         }
 
         // 4. Validate Receipt Conditions
@@ -392,10 +421,12 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
         }
 
         // 6. Verification confirmed -> Atomically credit requests and save purchase history
-        const result = await prisma.$transaction(async (tx) => {
+        let result;
+        try {
+        result = await prisma.$transaction(async (tx) => {
             const revenueRecord = await tx.revenue.create({
                 data: {
-                    id: cleanTransactionId,
+                    id: normalizedReference || cleanTransactionId,
                     user_id: user.id,
                     payer_name: payerName,
                     paid_requests: purchasedRequests,
@@ -417,6 +448,16 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
 
             return { revenueRecord, updatedUser };
         });
+        } catch (createErr) {
+            if (createErr instanceof Prisma.PrismaClientKnownRequestError && createErr.code === "P2002") {
+                return res.status(400).json({
+                    status: 400,
+                    success: false,
+                    message: "Duplicate payment transaction! This receipt has already been verified or used."
+                });
+            }
+            throw createErr;
+        }
 
         // Trigger success notification
         await createNotification({

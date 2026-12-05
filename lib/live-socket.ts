@@ -1,23 +1,20 @@
-import type { IncomingMessage, Server as HttpServer } from "node:http"
+import type { Server as HttpServer } from "node:http"
 import { WebSocketServer, WebSocket } from "ws"
-import { isOriginAllowed } from "./cors-origins.js"
 
 const HEARTBEAT_MS = 15000
+
+type SseWriter = (data: unknown) => void
 
 type LiveHub = {
     hasClients: () => boolean
     push: (data: unknown) => void
+    addSse: (write: SseWriter) => () => void
 }
 
 const hubs = new Map<string, LiveHub>()
 
 export function getLiveHub(type: string) {
     return hubs.get(type)
-}
-
-function originAllowed(request: IncomingMessage) {
-    const origin = request.headers.origin
-    return isOriginAllowed(typeof origin === "string" ? origin : undefined)
 }
 
 export function attachLiveSocket(
@@ -34,6 +31,7 @@ export function attachLiveSocket(
         path: options.path,
     })
     const alive = new WeakMap<WebSocket, boolean>()
+    const sseWriters = new Set<SseWriter>()
     let ticking = false
 
     function send(socket: WebSocket, data: unknown) {
@@ -42,12 +40,30 @@ export function attachLiveSocket(
         }
     }
 
+    function hasClients() {
+        return wss.clients.size > 0 || sseWriters.size > 0
+    }
+
     function push(data: unknown) {
         for (const client of wss.clients) send(client, data)
+        for (const write of sseWriters) {
+            try {
+                write(data)
+            } catch {
+                sseWriters.delete(write)
+            }
+        }
+    }
+
+    function addSse(write: SseWriter) {
+        sseWriters.add(write)
+        return () => {
+            sseWriters.delete(write)
+        }
     }
 
     async function broadcast() {
-        if (wss.clients.size === 0 || ticking) return
+        if (!hasClients() || ticking) return
         ticking = true
         try {
             push(await options.collect())
@@ -59,15 +75,12 @@ export function attachLiveSocket(
     }
 
     hubs.set(options.type, {
-        hasClients: () => wss.clients.size > 0,
+        hasClients,
         push,
+        addSse,
     })
 
-    wss.on("connection", (socket: WebSocket, request: IncomingMessage) => {
-        if (!originAllowed(request)) {
-            socket.close(1008, "origin not allowed")
-            return
-        }
+    wss.on("connection", (socket: WebSocket) => {
         alive.set(socket, true)
         socket.on("pong", () => alive.set(socket, true))
         socket.on("close", () => alive.delete(socket))
@@ -95,6 +108,7 @@ export function attachLiveSocket(
 
     server.on("close", () => {
         hubs.delete(options.type)
+        sseWriters.clear()
         clearInterval(tick)
         clearInterval(heartbeat)
         wss.close()
