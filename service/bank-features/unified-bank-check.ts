@@ -4,7 +4,11 @@ import { fetchAndNormalizeViaAdapter } from "../../modules/verification/verifica
 import { SaveTransactionData } from "../save-transaction.js";
 import { normalizeBankReceiptName } from "../../lib/payment/bank-name.js";
 import { amountWithinTolerance } from "../../lib/payment/project-payment-config.js";
-import { matchReceiverOnReceipt } from "../../lib/payment/receiver-match.js";
+import type { ProjectReceiverAccount } from "../../lib/payment/receiver-accounts.js";
+import {
+    matchReceiverForBank,
+    resolveProjectReceiverAccounts,
+} from "../../lib/payment/receiver-accounts.js";
 
 export { normalizeBankReceiptName };
 
@@ -266,6 +270,7 @@ export interface VerifyAndSaveTransactionInput {
     receipt: NormalizedBankReceipt;
     expectedReceiverName: string | null | undefined;
     expectedReceiverAccount?: string | null | undefined;
+    expectedReceiverAccounts?: ProjectReceiverAccount[] | null;
     amountTolerancePlus?: number | null;
     amountToleranceMinus?: number | null;
     requestedPriceAmount: unknown;
@@ -297,6 +302,7 @@ export async function verifyAndSaveBankTransaction(
         receipt,
         expectedReceiverName,
         expectedReceiverAccount,
+        expectedReceiverAccounts,
         amountTolerancePlus,
         amountToleranceMinus,
         requestedPriceAmount,
@@ -310,7 +316,6 @@ export async function verifyAndSaveBankTransaction(
     const paymentOnly = verificationMode === "payment_only";
 
     const expectedName = String(expectedReceiverName ?? "").trim();
-    const accountDigits = String(expectedReceiverAccount ?? "").replace(/\D/g, "");
     if (!expectedName) {
         return {
             status: "FAILED",
@@ -321,10 +326,18 @@ export async function verifyAndSaveBankTransaction(
             httpStatus: 400,
         };
     }
-    if (accountDigits.length < 4) {
+
+    const receiverAccounts =
+        expectedReceiverAccounts && expectedReceiverAccounts.length > 0
+            ? expectedReceiverAccounts
+            : resolveProjectReceiverAccounts({
+                  receiver_account_number: expectedReceiverAccount ?? null,
+              });
+
+    if (receiverAccounts.length === 0) {
         return {
             status: "FAILED",
-            message: "Project receiver account number is not configured.",
+            message: "Project receiver bank accounts are not configured.",
             success: false,
             data: null,
             errorKey: "MISSING_REQUIRED_FIELD",
@@ -332,13 +345,18 @@ export async function verifyAndSaveBankTransaction(
         };
     }
 
-    const receiverMatch = matchReceiverOnReceipt(receipt.receiverName, expectedName, accountDigits);
+    const receiverMatch = matchReceiverForBank({
+        receiptReceiver: receipt.receiverName,
+        expectedName,
+        bankCode,
+        accounts: receiverAccounts,
+    });
     if (!receiverMatch.ok) {
         const normalizedReceiptReceiver = normalizeBankReceiptName(receipt.receiverName);
         const normalizedExpectedReceiver = normalizeBankReceiptName(expectedName);
         return {
             status: "FAILED",
-            message: "Receiver information does not match the project recipient",
+            message: receiverMatch.message,
             error: `${normalizedReceiptReceiver} vs ${normalizedExpectedReceiver}`,
             success: false,
             data: null,

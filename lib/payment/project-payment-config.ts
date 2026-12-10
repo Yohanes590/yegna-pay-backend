@@ -1,3 +1,4 @@
+import { parseReceiverAccountsList, primaryLegacyAccountNumber } from "./receiver-accounts.js";
 import { digitsOnlyAccount } from "./receiver-match.js";
 
 export function parseAmountTolerance(value: unknown): { ok: true; value: number | null } | { ok: false; message: string } {
@@ -40,10 +41,17 @@ export function normalizeProjectPaymentPatch(body: Record<string, unknown>):
     | { ok: false; message: string } {
     const patch: Record<string, unknown> = {};
 
-    if (body.receiver_account_number !== undefined) {
+    if (body.receiver_accounts !== undefined) {
+        const parsed = parseReceiverAccountsList(body.receiver_accounts);
+        if (!parsed.ok) return parsed;
+        patch.receiver_accounts = parsed.accounts;
+        const legacy = primaryLegacyAccountNumber(parsed.accounts);
+        patch.receiver_account_number = legacy;
+    } else if (body.receiver_account_number !== undefined) {
         const account = validateReceiverAccountNumber(body.receiver_account_number);
         if (!account.ok) return account;
         patch.receiver_account_number = account.digits;
+        patch.receiver_accounts = [{ platform: "CBE", account_number: account.digits }];
     }
 
     if (body.amount_tolerance_plus !== undefined) {

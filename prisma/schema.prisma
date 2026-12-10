@@ -70,6 +70,8 @@ model Projects {
   receiver_name String?
   /// Digits-only CBE/bank account used for receiver fallback (name-last4 on receipt).
   receiver_account_number String?
+  /// [{ "platform": "CBE", "account_number": "0132..." }, ...]
+  receiver_accounts Json?
   /// Allowed ETB over-payment vs price_amount; null/0 = exact match only.
   amount_tolerance_plus Int?
   /// Allowed ETB under-payment vs price_amount; null/0 = exact match only.

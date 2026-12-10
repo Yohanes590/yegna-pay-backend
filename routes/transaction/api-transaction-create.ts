@@ -34,6 +34,7 @@ import {
 import { AppError } from "../../src/utils/app-error.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 import { createNotification } from "../../lib/notification-service.js";
+import { resolveProjectReceiverAccounts } from "../../lib/payment/receiver-accounts.js";
 
 const router = Router();
 
@@ -429,6 +430,7 @@ router.post("/", handleOptionalReceiptUpload, async (req: Request, res: Response
             bankCode: finalPlatform,
             receipt: receiptOutcome.receipt,
             expectedReceiverName: userStatusCheck.receiver_name,
+            expectedReceiverAccounts: resolveProjectReceiverAccounts(userStatusCheck),
             expectedReceiverAccount: userStatusCheck.receiver_account_number,
             amountTolerancePlus: userStatusCheck.amount_tolerance_plus,
             amountToleranceMinus: userStatusCheck.amount_tolerance_minus,

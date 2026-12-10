@@ -1,0 +1,1 @@
+ALTER TABLE "Projects" ADD COLUMN IF NOT EXISTS "receiver_accounts" JSONB;

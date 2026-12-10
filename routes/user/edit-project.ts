@@ -2,10 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { prisma } from "../../lib/prisma.js";
 import { resolveAuthenticatedUserId } from "../../lib/resolve-session-user.js";
 import { normalizeProjectEligibilityDate } from "../../service/bank-features/unified-bank-check.js";
-import {
-    normalizeProjectPaymentPatch,
-    validateReceiverAccountNumber,
-} from "../../lib/payment/project-payment-config.js";
+import { normalizeProjectPaymentPatch } from "../../lib/payment/project-payment-config.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 
 const router = Router();
@@ -62,7 +59,8 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
 
     const touchesReceiver =
         sanitizedUpdate.receiver_name !== undefined ||
-        sanitizedUpdate.receiver_account_number !== undefined;
+        sanitizedUpdate.receiver_account_number !== undefined ||
+        sanitizedUpdate.receiver_accounts !== undefined;
     if (touchesReceiver) {
         const receiverName =
             typeof sanitizedUpdate.receiver_name === "string" ? sanitizedUpdate.receiver_name.trim() : "";
@@ -73,14 +71,15 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
             return res.status(errPayload.status).json(errPayload);
         }
         sanitizedUpdate.receiver_name = receiverName;
-        const account = validateReceiverAccountNumber(sanitizedUpdate.receiver_account_number);
-        if (!account.ok) {
+        if (
+            sanitizedUpdate.receiver_accounts === undefined &&
+            sanitizedUpdate.receiver_account_number === undefined
+        ) {
             const errPayload = buildErrorResponse("MISSING_REQUIRED_FIELD", {
-                message: account.message,
+                message: "Add at least one receiver bank account.",
             });
             return res.status(errPayload.status).json(errPayload);
         }
-        sanitizedUpdate.receiver_account_number = account.digits;
     }
 
     try {
