@@ -2,6 +2,10 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { prisma } from "../../lib/prisma.js";
 import { resolveAuthenticatedUserId } from "../../lib/resolve-session-user.js";
 import { normalizeProjectEligibilityDate } from "../../service/bank-features/unified-bank-check.js";
+import {
+    parseAmountTolerance,
+    validateReceiverAccountNumber,
+} from "../../lib/payment/project-payment-config.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 
 const router = Router();
@@ -19,6 +23,14 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
         req.body.date_expire ??
         "";
     const paymentReceiverName = req.body.paymentReceiverName || req.body.receiver_name || "";
+    const receiverAccountNumber =
+        req.body.receiver_account_number || req.body.receiverAccountNumber || "";
+    const tolerancePlus = parseAmountTolerance(
+        req.body.amount_tolerance_plus ?? req.body.amountTolerancePlus
+    );
+    const toleranceMinus = parseAmountTolerance(
+        req.body.amount_tolerance_minus ?? req.body.amountToleranceMinus
+    );
     const detailVerification =
         req.body.detail_verification !== undefined
             ? Boolean(req.body.detail_verification)
@@ -33,10 +45,27 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
         return res.status(errPayload.status).json(errPayload);
     }
 
-    if (detailVerification && !paymentReceiverName) {
+    if (!paymentReceiverName || !String(paymentReceiverName).trim()) {
         const errPayload = buildErrorResponse("MISSING_REQUIRED_FIELD", {
-            message: "Payment receiver name is required when detailed verification is enabled.",
+            message: "Payment receiver name is required.",
         });
+        return res.status(errPayload.status).json(errPayload);
+    }
+
+    const accountCheck = validateReceiverAccountNumber(receiverAccountNumber);
+    if (!accountCheck.ok) {
+        const errPayload = buildErrorResponse("MISSING_REQUIRED_FIELD", {
+            message: accountCheck.message,
+        });
+        return res.status(errPayload.status).json(errPayload);
+    }
+
+    if (!tolerancePlus.ok) {
+        const errPayload = buildErrorResponse("INVALID_REQUEST", { message: tolerancePlus.message });
+        return res.status(errPayload.status).json(errPayload);
+    }
+    if (!toleranceMinus.ok) {
+        const errPayload = buildErrorResponse("INVALID_REQUEST", { message: toleranceMinus.message });
         return res.status(errPayload.status).json(errPayload);
     }
 
@@ -77,7 +106,10 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
                 project_description: project_discription,
                 ProjectBalance: "0.00 ETB",
                 before_expires: expiresDate,
-                receiver_name: paymentReceiverName || null,
+                receiver_name: paymentReceiverName.trim(),
+                receiver_account_number: accountCheck.digits,
+                amount_tolerance_plus: tolerancePlus.value,
+                amount_tolerance_minus: toleranceMinus.value,
                 detail_verification: detailVerification,
                 user: {
                     connect: {
