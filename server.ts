@@ -11,6 +11,9 @@ async function bootstrap() {
         `[boot] starting node=${process.version} PORT=${PORT} HOST=${HOST} cwd=${process.cwd()}`
     );
     try {
+        const { runStartupSqlMigrations } = await import("./lib/run-startup-sql-migrations.js");
+        await runStartupSqlMigrations();
+
         const { default: app } = await import("./app.js");
         const { startWebhookOutboxWorker } = await import("./service/webhook-outbox.js");
         const { createServer } = await import("node:http");
