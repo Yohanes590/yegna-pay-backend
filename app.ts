@@ -24,6 +24,7 @@ import BuyRequest from './routes/user/buy-request.js'
 import qrImagesRouter from "./routes/user/qr-images.js"
 import notificationsRouter from "./routes/user/notifications.js"
 import publicConfigRouter from "./routes/config/public.js"
+import publicBlogRouter from "./routes/config/blog.js"
 import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js"
 import { maintenanceMiddleware } from "./middlewares/maintenance.middleware.js"
 import { collectLiveHealth } from "./lib/live-health.js"
@@ -175,6 +176,8 @@ app.use("/auth/login", login)
 
 app.use("/api/config/public", publicConfigRouter)
 app.use("/config/public", publicConfigRouter)
+app.use("/api/config/blog", publicBlogRouter)
+app.use("/config/blog", publicBlogRouter)
 
 // user related route
 app.use("/user/create-project", userCreate)

@@ -39,7 +39,8 @@ export type LiveDashboardSnapshot = {
         failedToday: number
         pendingToday: number
         successRate: number
-        expectedAmount: number
+        expectedRevenue: number
+        paymentVolume: number
         lowQuotaMerchants: number
         webhookGapProjects: number
     }
@@ -182,7 +183,8 @@ async function queryDashboard(): Promise<LiveDashboardSnapshot> {
             failedToday,
             pendingToday,
             successRate: successRate(successToday, txToday.length),
-            expectedAmount: Number(txAgg._sum.transaction_amount || 0),
+            expectedRevenue: Number(revenueAgg._sum.paid_requests || 0),
+            paymentVolume: Number(txAgg._sum.transaction_amount || 0),
             lowQuotaMerchants: lowQuota,
             webhookGapProjects: webhookGaps.filter((project) => !project.call_back_url || project.call_back_url.length < 8).length,
         },
@@ -254,7 +256,7 @@ export function noteDashboardPayment(input: {
         metrics.successRate = successRate(metrics.successToday, metrics.txToday)
     }
     const nextVolume = snapshot.volume + Number(input.amount || 0)
-    metrics.expectedAmount = nextVolume
+    metrics.paymentVolume = nextVolume
 
     publish({
         ...snapshot,
