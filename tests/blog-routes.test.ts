@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
@@ -20,11 +21,13 @@ describe("blog config API routes with R2 upload", () => {
     let server: Server;
     let baseUrl = "";
     let storedPosts: { posts: unknown[] } | null = null;
+    const grantStore = new Map<string, { value: unknown; updated_at: Date }>();
     const uploadedKeys: string[] = [];
 
     const origAdminFindFirst = prisma.admin.findFirst;
     const origSettingFindUnique = prisma.platformSetting.findUnique;
     const origSettingUpsert = prisma.platformSetting.upsert;
+    const origSettingDeleteMany = prisma.platformSetting.deleteMany;
 
     const mainAdminToken = jwt.sign(
         { id: "admin-1", admin_email: "admin@yegnapay.com" },
@@ -64,22 +67,44 @@ describe("blog config API routes with R2 upload", () => {
         (prisma.platformSetting as unknown as { findUnique: unknown }).findUnique = async (args: {
             where?: { key?: string };
         }) => {
-            if (args?.where?.key === BLOG_POSTS_SETTING_KEY && storedPosts) {
+            const key = args?.where?.key;
+            if (key === BLOG_POSTS_SETTING_KEY && storedPosts) {
                 return { key: BLOG_POSTS_SETTING_KEY, value: storedPosts, updated_at: new Date() };
+            }
+            if (key && grantStore.has(key)) {
+                const entry = grantStore.get(key)!;
+                return { key, value: entry.value, updated_at: entry.updated_at };
             }
             return null;
         };
 
         (prisma.platformSetting as unknown as { upsert: unknown }).upsert = async (args: {
             where?: { key?: string };
-            create?: { value: { posts: unknown[] } };
-            update?: { value: { posts: unknown[] } };
+            create?: { value: unknown };
+            update?: { value: unknown };
         }) => {
-            if (args?.where?.key === BLOG_POSTS_SETTING_KEY) {
-                storedPosts = args.update?.value ?? args.create?.value ?? { posts: [] };
+            const key = args?.where?.key;
+            if (key === BLOG_POSTS_SETTING_KEY) {
+                storedPosts = (args.update?.value ?? args.create?.value ?? { posts: [] }) as { posts: unknown[] };
                 return { key: BLOG_POSTS_SETTING_KEY, value: storedPosts, updated_at: new Date() };
             }
+            if (key) {
+                const value = args.update?.value ?? args.create?.value;
+                const entry = { value, updated_at: new Date() };
+                grantStore.set(key, entry);
+                return { key, value, updated_at: entry.updated_at };
+            }
             return null;
+        };
+
+        (prisma.platformSetting as unknown as { deleteMany: unknown }).deleteMany = async (args: {
+            where?: { key?: string };
+        }) => {
+            const key = args?.where?.key;
+            if (typeof key === "string" && grantStore.delete(key)) {
+                return { count: 1 };
+            }
+            return { count: 0 };
         };
 
         const app = Express();
@@ -102,6 +127,7 @@ describe("blog config API routes with R2 upload", () => {
         (prisma.platformSetting as unknown as { findUnique: unknown }).findUnique =
             origSettingFindUnique;
         (prisma.platformSetting as unknown as { upsert: unknown }).upsert = origSettingUpsert;
+        (prisma.platformSetting as unknown as { deleteMany: unknown }).deleteMany = origSettingDeleteMany;
     });
 
     it("rejects unauthorized and customer-support uploads", async () => {
@@ -237,5 +263,82 @@ describe("blog config API routes with R2 upload", () => {
         const newImgFileName = edited.post.imageKey!.replace(/^blog\//, "");
         const newImgRes = await fetch(`${baseUrl}/image/${encodeURIComponent(newImgFileName)}`);
         assert.equal(newImgRes.status, 200);
+    });
+
+    it("accepts ADMIN_SECRETE_KEY and single-use DB upload grants across mismatched secrets", async () => {
+        const origAdminSecret = process.env.ADMIN_SECRETE_KEY;
+        try {
+            const separateSecret = "vercel-admin-secret-distinct-key-123";
+            process.env.ADMIN_SECRETE_KEY = separateSecret;
+            const separateJwt = jwt.sign(
+                { id: "admin-1", admin_email: "admin@yegnapay.com" },
+                separateSecret,
+                { algorithm: "HS256" }
+            );
+
+            const pngSample = await sharp({
+                create: { width: 120, height: 80, channels: 3, background: { r: 16, g: 185, b: 129 } },
+            })
+                .png()
+                .toBuffer();
+
+            const secretForm = new FormData();
+            secretForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "admin-secret.png");
+            const secretRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: { Authorization: `Bearer ${separateJwt}` },
+                body: secretForm,
+            });
+            assert.equal(secretRes.status, 201);
+            const secretPayload = (await secretRes.json()) as { imageKey?: string };
+            assert.ok(secretPayload.imageKey);
+            uploadedKeys.push(secretPayload.imageKey!);
+
+            delete process.env.ADMIN_SECRETE_KEY;
+            const rawGrant = crypto.randomBytes(32).toString("hex");
+            const grantHash = crypto.createHash("sha256").update(rawGrant).digest("hex");
+            grantStore.set(`__blog_media_grant:${grantHash}`, {
+                value: {
+                    adminEmail: "admin@yegnapay.com",
+                    action: "blog_media",
+                    expiresAt: Date.now() + 60_000,
+                },
+                updated_at: new Date(),
+            });
+
+            const grantForm = new FormData();
+            grantForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "grant.png");
+            const grantRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${separateJwt}`,
+                    "x-blog-admin-grant": rawGrant,
+                },
+                body: grantForm,
+            });
+            assert.equal(grantRes.status, 201);
+            const grantPayload = (await grantRes.json()) as { imageKey?: string };
+            assert.ok(grantPayload.imageKey);
+            uploadedKeys.push(grantPayload.imageKey!);
+
+            // Reusing the consumed single-use grant must fail with 401
+            const replayForm = new FormData();
+            replayForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "replay.png");
+            const replayRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${separateJwt}`,
+                    "x-blog-admin-grant": rawGrant,
+                },
+                body: replayForm,
+            });
+            assert.equal(replayRes.status, 401);
+        } finally {
+            if (origAdminSecret === undefined) {
+                delete process.env.ADMIN_SECRETE_KEY;
+            } else {
+                process.env.ADMIN_SECRETE_KEY = origAdminSecret;
+            }
+        }
     });
 });

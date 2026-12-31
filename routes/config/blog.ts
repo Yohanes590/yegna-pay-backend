@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import jwt, { type JwtPayload } from "jsonwebtoken";
 import multer from "multer";
@@ -63,35 +64,107 @@ function handleOptionalBlogImageUpload(req: Request, res: Response, next: NextFu
     });
 }
 
+const BLOG_MEDIA_GRANT_PREFIX = "__blog_media_grant:";
+const SAFE_BLOG_GRANT_RE = /^[a-f0-9]{64}$/;
+
+function getAdminJwtSecrets(): string[] {
+    const candidates = [
+        process.env.ADMIN_SECRETE_KEY,
+        process.env.ADMIN_JWT_SECRET,
+        process.env.SECRETE_KEY,
+        process.env.JWT_SECRET,
+    ];
+    const seen = new Set<string>();
+    const secrets: string[] = [];
+    for (const raw of candidates) {
+        const clean = (raw || "").trim();
+        if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            secrets.push(clean);
+        }
+    }
+    return secrets;
+}
+
+async function consumeAdminMediaGrant(rawGrant: string): Promise<string | null> {
+    if (!SAFE_BLOG_GRANT_RE.test(rawGrant)) {
+        return null;
+    }
+
+    const grantHash = crypto.createHash("sha256").update(rawGrant).digest("hex");
+    const key = `${BLOG_MEDIA_GRANT_PREFIX}${grantHash}`;
+    const record = await prisma.platformSetting.findUnique({ where: { key } });
+    const consumed = await prisma.platformSetting.deleteMany({ where: { key } });
+    if (!record || consumed.count !== 1) {
+        return null;
+    }
+
+    const payload = record.value as { adminEmail?: unknown; action?: unknown; expiresAt?: unknown } | null;
+    const expiresAt = typeof payload?.expiresAt === "number" ? payload.expiresAt : 0;
+    const adminEmail = typeof payload?.adminEmail === "string" ? payload.adminEmail.trim() : "";
+    if (payload?.action !== "blog_media" || !adminEmail || expiresAt <= Date.now()) {
+        return null;
+    }
+
+    return adminEmail;
+}
+
 async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunction) {
-    const authHeader = req.headers.authorization;
-    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const bodyToken =
-        req.body && typeof req.body === "object" && typeof (req.body as { token?: unknown }).token === "string"
-            ? String((req.body as { token: string }).token).trim()
-            : "";
-    const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
-    const token = bearer || headerToken || bodyToken;
-
-    if (!token) {
-        return res.status(401).json({ success: false, message: "Unauthorized admin access." });
-    }
-
-    const secret = (process.env.SECRETE_KEY || "").trim();
-    if (!secret) {
-        return res.status(500).json({ success: false, message: "Server admin authentication is not configured." });
-    }
-
     let adminEmail: string | undefined;
-    try {
-        const decoded = jwt.verify(token, secret) as JwtPayload;
-        adminEmail = typeof decoded?.admin_email === "string" ? decoded.admin_email : undefined;
-    } catch {
-        return res.status(401).json({ success: false, message: "Invalid or expired admin token." });
-    }
 
-    if (!adminEmail) {
-        return res.status(401).json({ success: false, message: "Invalid admin token payload." });
+    const rawGrant =
+        typeof req.headers["x-blog-admin-grant"] === "string"
+            ? req.headers["x-blog-admin-grant"].trim()
+            : "";
+
+    if (rawGrant) {
+        try {
+            const grantedEmail = await consumeAdminMediaGrant(rawGrant);
+            if (!grantedEmail) {
+                return res.status(401).json({ success: false, message: "Invalid or expired admin upload grant." });
+            }
+            adminEmail = grantedEmail;
+        } catch (error: unknown) {
+            console.error("[blog admin grant auth]", error instanceof Error ? error.message : error);
+            return res.status(500).json({ success: false, message: "Failed to verify admin upload grant." });
+        }
+    } else {
+        const authHeader = req.headers.authorization;
+        const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const bodyToken =
+            req.body && typeof req.body === "object" && typeof (req.body as { token?: unknown }).token === "string"
+                ? String((req.body as { token: string }).token).trim()
+                : "";
+        const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
+        const token = bearer || headerToken || bodyToken;
+
+        if (!token) {
+            return res.status(401).json({ success: false, message: "Unauthorized admin access." });
+        }
+
+        const secrets = getAdminJwtSecrets();
+        if (secrets.length === 0) {
+            return res.status(500).json({ success: false, message: "Server admin authentication is not configured." });
+        }
+
+        let verifiedPayload: JwtPayload | null = null;
+        for (const secret of secrets) {
+            try {
+                verifiedPayload = jwt.verify(token, secret) as JwtPayload;
+                break;
+            } catch {
+                // Try the next configured secret
+            }
+        }
+
+        if (!verifiedPayload) {
+            return res.status(401).json({ success: false, message: "Invalid or expired admin token." });
+        }
+
+        adminEmail = typeof verifiedPayload.admin_email === "string" ? verifiedPayload.admin_email : undefined;
+        if (!adminEmail) {
+            return res.status(401).json({ success: false, message: "Invalid admin token payload." });
+        }
     }
 
     try {
