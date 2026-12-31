@@ -11,6 +11,10 @@ export declare function loadMerchantUserByEmail(email: string): Promise<({
         ProjectBalance: string;
         before_expires: string | null;
         receiver_name: string | null;
+        receiver_account_number: string | null;
+        receiver_accounts: import("@prisma/client/runtime/client").JsonValue | null;
+        amount_tolerance_plus: number | null;
+        amount_tolerance_minus: number | null;
         detail_verification: boolean;
     }[];
     revenues: {

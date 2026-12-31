@@ -2,6 +2,7 @@ import { Router } from "express";
 import { prisma } from "../../lib/prisma.js";
 import { resolveAuthenticatedUserId } from "../../lib/resolve-session-user.js";
 import { normalizeProjectEligibilityDate } from "../../service/bank-features/unified-bank-check.js";
+import { normalizeProjectPaymentPatch } from "../../lib/payment/project-payment-config.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 const router = Router();
 router.post("/", async (req, res, next) => {
@@ -39,6 +40,34 @@ router.post("/", async (req, res, next) => {
             message: "Project id is required.",
         });
         return res.status(errPayload.status).json(errPayload);
+    }
+    const paymentPatch = normalizeProjectPaymentPatch(sanitizedUpdate);
+    if (!paymentPatch.ok) {
+        const errPayload = buildErrorResponse("INVALID_REQUEST", {
+            message: paymentPatch.message,
+        });
+        return res.status(errPayload.status).json(errPayload);
+    }
+    Object.assign(sanitizedUpdate, paymentPatch.patch);
+    const touchesReceiver = sanitizedUpdate.receiver_name !== undefined ||
+        sanitizedUpdate.receiver_account_number !== undefined ||
+        sanitizedUpdate.receiver_accounts !== undefined;
+    if (touchesReceiver) {
+        const receiverName = typeof sanitizedUpdate.receiver_name === "string" ? sanitizedUpdate.receiver_name.trim() : "";
+        if (!receiverName) {
+            const errPayload = buildErrorResponse("MISSING_REQUIRED_FIELD", {
+                message: "Receiver account name is required.",
+            });
+            return res.status(errPayload.status).json(errPayload);
+        }
+        sanitizedUpdate.receiver_name = receiverName;
+        if (sanitizedUpdate.receiver_accounts === undefined &&
+            sanitizedUpdate.receiver_account_number === undefined) {
+            const errPayload = buildErrorResponse("MISSING_REQUIRED_FIELD", {
+                message: "Add at least one receiver bank account.",
+            });
+            return res.status(errPayload.status).json(errPayload);
+        }
     }
     try {
         const owned = await prisma.projects.findFirst({

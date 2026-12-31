@@ -5,7 +5,7 @@ import { ProjectAPIKey } from "../../service/ProjectAPICheck.js";
 import { enqueueWebhook } from "../../service/webhook-outbox.js";
 import { claimIdempotencyProcessing, completeIdempotency, getCompletedIdempotency, releaseIdempotency, resolveIdempotencyKey, } from "../../lib/payment/idempotency.js";
 import { upsertPaymentLifecycle } from "../../lib/payment/lifecycle.js";
-import { buildVerifiedSuccessPayload, findExistingBankTransaction, mapTransactionToVerifyData, } from "../../lib/payment/verified-replay.js";
+import { claimReceiptReference, markReceiptReferenceUsed, releaseReceiptReference, } from "../../lib/payment/receipt-guard.js";
 import { TransactionLogSaved } from "../../service/transaction-services/transaction-log.js";
 import { TransactionIDCheck } from "../../service/transaction-services/transaction-id-check.js";
 import { UserRequestAmount, deductUserRequestCredit } from "../../lib/request-checker.js";
@@ -17,6 +17,7 @@ import { fetchAndNormalizeBankReceipt, verifyAndSaveBankTransaction, } from "../
 import { AppError } from "../../src/utils/app-error.js";
 import { buildErrorResponse } from "../../src/utils/error-registry.js";
 import { createNotification } from "../../lib/notification-service.js";
+import { resolveProjectReceiverAccounts } from "../../lib/payment/receiver-accounts.js";
 const router = Router();
 const receiptUpload = multer({
     storage: multer.memoryStorage(),
@@ -191,35 +192,23 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
             });
             return res.status(errPayload.status).json(errPayload);
         }
-        // Preliminary duplicate check (DB unique constraint on Transaction.transaction_id enforces concurrency safety)
-        const transactionIdChecker = await TransactionIDCheck(finalTransactionId);
-        if (transactionIdChecker.status === false) {
-            const existingTx = await findExistingBankTransaction(finalTransactionId);
-            if (existingTx && existingTx.projectId === userStatusCheck.id) {
-                const replayData = mapTransactionToVerifyData(existingTx);
-                const replayBody = buildVerifiedSuccessPayload("Transaction already verified (idempotent replay)", replayData);
-                const replayKey = resolveIdempotencyKey(req, userStatusCheck.id, finalTransactionId, price_amount);
-                await completeIdempotency(replayKey, 200, replayBody);
-                await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
-                    replay: true,
-                });
-                return res.status(200).json(replayBody);
-            }
-            const LoggedData = {
+        const idempotencyKey = resolveIdempotencyKey(req, userStatusCheck.id, finalTransactionId, price_amount);
+        const explicitRetry = idempotencyKey.startsWith("hdr:");
+        const rejectDuplicate = async (reason, reference) => {
+            await TransactionLogSaved({
                 transaction_id: finalTransactionId,
                 event: "DUPLICATED TRANSACTION ID",
-                message: "Duplicated transaction ID Detected",
+                message: reason,
                 transaction_status: "failed",
                 transaction_bank: finalPlatform,
-            };
-            await TransactionLogSaved(LoggedData);
+            });
             if (userStatusCheck?.user?.id) {
                 await createNotification({
                     userId: userStatusCheck.user.id,
                     type: "security",
                     title: "Duplicate Transaction Detected",
-                    description: `Transaction ID "${finalTransactionId}" on ${finalPlatform} has already been verified and was rejected.`,
-                    longDetails: `Transaction ID: ${finalTransactionId}\nBank Platform: ${finalPlatform}\nProject: ${userStatusCheck.project_name}\nStatus: REJECTED\nReason: Duplicate transaction ID replay detected. This transaction was previously verified and cannot be reused.`,
+                    description: `Receipt "${reference || finalTransactionId}" on ${finalPlatform} was already verified and the reuse was rejected.`,
+                    longDetails: `Transaction ID: ${finalTransactionId}\n${reference ? `Bank reference: ${reference}\n` : ""}Bank Platform: ${finalPlatform}\nProject: ${userStatusCheck.project_name}\nStatus: REJECTED\nReason: ${reason}. A receipt can only be verified once.`,
                 });
             }
             await recordQrAttempt({
@@ -232,10 +221,27 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
                 currency: storedCurrency,
                 failureReason: "This transaction has already been verified",
             });
+            await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "FAILED", {
+                duplicate: true,
+                ...(reference ? { reference } : {}),
+            }).catch(() => undefined);
             const errPayload = buildErrorResponse("DUPLICATE_TRANSACTION", {
                 transaction_status: "FAILED",
             });
-            return res.status(errPayload.status).json(errPayload);
+            return res.status(errPayload.status).json({ ...errPayload, already_verified: true });
+        };
+        // Only a retry carrying the merchant's own Idempotency-Key may receive the original response again.
+        if (explicitRetry) {
+            const cachedIdempotency = await getCompletedIdempotency(idempotencyKey);
+            const cachedTxId = cachedIdempotency?.response_body
+                ?.data?.transaction_id;
+            if (cachedIdempotency && cachedTxId === finalTransactionId) {
+                return res.status(cachedIdempotency.http_status).json(cachedIdempotency.response_body);
+            }
+        }
+        const transactionIdChecker = await TransactionIDCheck(finalTransactionId);
+        if (transactionIdChecker.status === false) {
+            return rejectDuplicate("Duplicated transaction ID detected");
         }
         // 7. Check user request quota
         const userIdExtractor = await UserIdFinder(APIkey);
@@ -273,11 +279,6 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
             });
             return res.status(errPayload.status).json(errPayload);
         }
-        const idempotencyKey = resolveIdempotencyKey(req, userStatusCheck.id, finalTransactionId, price_amount);
-        const cachedIdempotency = await getCompletedIdempotency(idempotencyKey);
-        if (cachedIdempotency) {
-            return res.status(cachedIdempotency.http_status).json(cachedIdempotency.response_body);
-        }
         const idempotencyClaim = await claimIdempotencyProcessing({
             idempotencyKey,
             projectId: userStatusCheck.id,
@@ -291,6 +292,8 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
         }
         let idempotencyActive = true;
         let idempotencyCompleted = false;
+        let receiptKey = null;
+        let receiptUsed = false;
         await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "PROCESSING");
         try {
             // 8. Fetch and validate the receipt via the selected bank's reading function
@@ -312,12 +315,26 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
                 });
                 return res.status(errPayload.status).json(errPayload);
             }
+            // 8b. Lock the bank's own receipt reference so another link/ID for the same payment is rejected
+            const receiptClaim = await claimReceiptReference({
+                reference: receiptOutcome.receipt.referenceNo,
+                projectId: userStatusCheck.id,
+                transactionId: finalTransactionId,
+            });
+            if (!receiptClaim.ok) {
+                return rejectDuplicate(`Receipt reference ${receiptClaim.reference} was already verified as ${receiptClaim.transactionId}`, receiptClaim.reference);
+            }
+            receiptKey = receiptClaim.key;
             // 9. Verify recipient, amount, date restriction, and persist transaction atomically (unique constraint prevents concurrent duplicates)
             const verificationMode = userStatusCheck.detail_verification === false ? "payment_only" : "detailed";
             const verificationResponse = await verifyAndSaveBankTransaction({
                 bankCode: finalPlatform,
                 receipt: receiptOutcome.receipt,
                 expectedReceiverName: userStatusCheck.receiver_name,
+                expectedReceiverAccounts: resolveProjectReceiverAccounts(userStatusCheck),
+                expectedReceiverAccount: userStatusCheck.receiver_account_number,
+                amountTolerancePlus: userStatusCheck.amount_tolerance_plus,
+                amountToleranceMinus: userStatusCheck.amount_tolerance_minus,
                 requestedPriceAmount: price_amount,
                 projectDateRestriction: userStatusCheck.before_expires,
                 transactionId: finalTransactionId,
@@ -327,34 +344,7 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
             });
             if (!verificationResponse.success) {
                 if (verificationResponse.isDuplicate) {
-                    const existingTx = await findExistingBankTransaction(finalTransactionId);
-                    if (existingTx && existingTx.projectId === userStatusCheck.id) {
-                        const replayData = mapTransactionToVerifyData(existingTx);
-                        const replayBody = buildVerifiedSuccessPayload("Transaction already verified (concurrent idempotent replay)", replayData);
-                        await completeIdempotency(idempotencyKey, 200, replayBody);
-                        idempotencyCompleted = true;
-                        await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "SUCCESS", {
-                            replay: true,
-                            concurrent: true,
-                        });
-                        return res.status(200).json(replayBody);
-                    }
-                    await TransactionLogSaved({
-                        transaction_id: finalTransactionId,
-                        event: "DUPLICATED TRANSACTION ID",
-                        message: "Concurrent duplicate transaction ID blocked",
-                        transaction_status: "failed",
-                        transaction_bank: finalPlatform,
-                    });
-                    if (userStatusCheck?.user?.id) {
-                        await createNotification({
-                            userId: userStatusCheck.user.id,
-                            type: "security",
-                            title: "Duplicate Transaction Detected",
-                            description: `Transaction ID "${finalTransactionId}" on ${finalPlatform} has already been verified and was rejected.`,
-                            longDetails: `Transaction ID: ${finalTransactionId}\nBank Platform: ${finalPlatform}\nProject: ${userStatusCheck.project_name}\nStatus: REJECTED\nReason: Duplicate transaction ID replay detected.`,
-                        });
-                    }
+                    return rejectDuplicate("Concurrent duplicate transaction ID blocked");
                 }
                 await recordQrAttempt({
                     projectId: userStatusCheck.id,
@@ -374,6 +364,8 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
                 });
                 return res.status(errPayload.status).json(errPayload);
             }
+            await markReceiptReferenceUsed(receiptKey);
+            receiptUsed = true;
             const deductResult = await deductUserRequestCredit(userIdExtractor.data);
             if (!deductResult.success) {
                 await recordQrAttempt({
@@ -442,6 +434,9 @@ router.post("/", handleOptionalReceiptUpload, async (req, res, next) => {
             return res.status(200).json(successBody);
         }
         finally {
+            if (receiptKey && !receiptUsed) {
+                await releaseReceiptReference(receiptKey).catch(() => undefined);
+            }
             if (idempotencyActive && !idempotencyCompleted) {
                 await releaseIdempotency(idempotencyKey);
                 await upsertPaymentLifecycle(userStatusCheck.id, finalTransactionId, "FAILED").catch(() => undefined);

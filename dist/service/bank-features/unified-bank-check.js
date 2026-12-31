@@ -1,12 +1,9 @@
 import { fetchAndNormalizeViaAdapter } from "../../modules/verification/verification.service.js";
 import { SaveTransactionData } from "../save-transaction.js";
-export function normalizeBankReceiptName(name) {
-    return String(name || "")
-        .toLowerCase()
-        .trim()
-        .replace(/\.+$/, "")
-        .replace(/\s+/g, " ");
-}
+import { normalizeBankReceiptName } from "../../lib/payment/bank-name.js";
+import { amountWithinTolerance } from "../../lib/payment/project-payment-config.js";
+import { matchReceiverForBank, resolveProjectReceiverAccounts, } from "../../lib/payment/receiver-accounts.js";
+export { normalizeBankReceiptName };
 export function parseNumericAmount(rawAmount) {
     const cleaned = String(rawAmount ?? "").replace(/[^0-9.]/g, "");
     if (!cleaned) {
@@ -194,22 +191,52 @@ export async function fetchAndNormalizeBankReceipt(_bankCode, bankConfig, transa
     return fetchAndNormalizeViaAdapter(bankConfig, transactionId, ...(transactionUrl ? [transactionUrl] : []));
 }
 export async function verifyAndSaveBankTransaction(input, shouldSave = true) {
-    const { bankCode, receipt, expectedReceiverName, requestedPriceAmount, projectDateRestriction, transactionId, projectId, currency = "ETB", verificationMode = "detailed", } = input;
+    const { bankCode, receipt, expectedReceiverName, expectedReceiverAccount, expectedReceiverAccounts, amountTolerancePlus, amountToleranceMinus, requestedPriceAmount, projectDateRestriction, transactionId, projectId, currency = "ETB", verificationMode = "detailed", } = input;
     const paymentOnly = verificationMode === "payment_only";
-    if (!paymentOnly) {
+    const expectedName = String(expectedReceiverName ?? "").trim();
+    if (!expectedName) {
+        return {
+            status: "FAILED",
+            message: "Project receiver name is not configured.",
+            success: false,
+            data: null,
+            errorKey: "MISSING_REQUIRED_FIELD",
+            httpStatus: 400,
+        };
+    }
+    const receiverAccounts = expectedReceiverAccounts && expectedReceiverAccounts.length > 0
+        ? expectedReceiverAccounts
+        : resolveProjectReceiverAccounts({
+            receiver_account_number: expectedReceiverAccount ?? null,
+        });
+    if (receiverAccounts.length === 0) {
+        return {
+            status: "FAILED",
+            message: "Project receiver bank accounts are not configured.",
+            success: false,
+            data: null,
+            errorKey: "MISSING_REQUIRED_FIELD",
+            httpStatus: 400,
+        };
+    }
+    const receiverMatch = matchReceiverForBank({
+        receiptReceiver: receipt.receiverName,
+        expectedName,
+        bankCode,
+        accounts: receiverAccounts,
+    });
+    if (!receiverMatch.ok) {
         const normalizedReceiptReceiver = normalizeBankReceiptName(receipt.receiverName);
-        const normalizedExpectedReceiver = normalizeBankReceiptName(expectedReceiverName);
-        if (!normalizedExpectedReceiver || normalizedReceiptReceiver !== normalizedExpectedReceiver) {
-            return {
-                status: "FAILED",
-                message: "Receiver information does not match the project recipient",
-                error: `${normalizedReceiptReceiver} vs ${normalizedExpectedReceiver}`,
-                success: false,
-                data: null,
-                errorKey: "RECEIVER_MISMATCH",
-                httpStatus: 400,
-            };
-        }
+        const normalizedExpectedReceiver = normalizeBankReceiptName(expectedName);
+        return {
+            status: "FAILED",
+            message: receiverMatch.message,
+            error: `${normalizedReceiptReceiver} vs ${normalizedExpectedReceiver}`,
+            success: false,
+            data: null,
+            errorKey: "RECEIVER_MISMATCH",
+            httpStatus: 400,
+        };
     }
     const cleanTransferred = parseNumericAmount(receipt.transferredAmount);
     const cleanPrice = parseNumericAmount(requestedPriceAmount);
@@ -226,7 +253,7 @@ export async function verifyAndSaveBankTransaction(input, shouldSave = true) {
             httpStatus: 400,
         };
     }
-    if (cleanTransferred !== cleanPrice) {
+    if (!amountWithinTolerance(cleanTransferred, cleanPrice, amountTolerancePlus, amountToleranceMinus)) {
         return {
             status: "FAILED",
             message: "Transaction amount does not match the requested price",

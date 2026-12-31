@@ -1,5 +1,8 @@
 import type { BankConfig } from "../../lib/bank-registry.types.js";
 import type { SupportedBankCode } from "../../lib/bank-resolver.js";
+import { normalizeBankReceiptName } from "../../lib/payment/bank-name.js";
+import type { ProjectReceiverAccount } from "../../lib/payment/receiver-accounts.js";
+export { normalizeBankReceiptName };
 export interface NormalizedBankReceipt {
     receiverName: string;
     payerName: string;
@@ -15,7 +18,6 @@ export type FetchReceiptOutcome = {
     transaction_status: "FAILED" | "INVALID";
     message: string;
 };
-export declare function normalizeBankReceiptName(name?: string | null): string;
 export declare function parseNumericAmount(rawAmount: unknown): number | null;
 export declare function parseBankReceiptDate(rawDate?: string | null): Date;
 export declare function getTodayEthiopiaDateString(): string;
@@ -34,6 +36,10 @@ export interface VerifyAndSaveTransactionInput {
     bankCode: SupportedBankCode;
     receipt: NormalizedBankReceipt;
     expectedReceiverName: string | null | undefined;
+    expectedReceiverAccount?: string | null | undefined;
+    expectedReceiverAccounts?: ProjectReceiverAccount[] | null;
+    amountTolerancePlus?: number | null;
+    amountToleranceMinus?: number | null;
     requestedPriceAmount: unknown;
     projectDateRestriction?: string | Date | null;
     transactionId: string;

@@ -23,14 +23,30 @@ import BuyRequest from './routes/user/buy-request.js';
 import qrImagesRouter from "./routes/user/qr-images.js";
 import notificationsRouter from "./routes/user/notifications.js";
 import publicConfigRouter from "./routes/config/public.js";
+import publicBlogRouter from "./routes/config/blog.js";
 import { getPrimaryClientUrl, isOriginAllowed } from "./lib/cors-origins.js";
+import { maintenanceMiddleware } from "./middlewares/maintenance.middleware.js";
+import { collectLiveHealth } from "./lib/live-health.js";
+import { allowLiveCors, attachLiveHttpStreams } from "./lib/live-sse.js";
 // ------------------------------- //
 const app = Express();
 app.set('trust proxy', 1);
-// Plain health probe for reverse proxies (no DB, no rate limit)
-app.get("/health", (_req, res) => {
-    res.status(200).json({ ok: true, service: "yegna-pay-backend" });
+// Liveness stays 200 for reverse proxies; body includes live DB and process stats.
+app.options("/health", (_req, res) => {
+    allowLiveCors(res);
+    res.status(204).end();
 });
+app.get("/health", async (_req, res) => {
+    allowLiveCors(res);
+    try {
+        const snapshot = await collectLiveHealth({ includeFrontend: false });
+        res.status(200).json(snapshot);
+    }
+    catch {
+        res.status(200).json({ ok: false, service: "yegna-pay-backend" });
+    }
+});
+attachLiveHttpStreams(app);
 const clientUrl = getPrimaryClientUrl();
 const corsOptions = {
     origin: (origin, callback) => {
@@ -121,6 +137,7 @@ app.options(["/api/auth", "/api/auth/*splat"], defaultCors);
 app.all(["/api/auth", "/api/auth/*splat"], defaultCors, (req, res) => authHandler(req, res));
 app.use(Express.json());
 app.use(Express.urlencoded({ extended: true }));
+app.use(maintenanceMiddleware);
 app.use(RateLimiter);
 app.get("/", (req, res) => {
     if (req.query.error) {
@@ -144,6 +161,8 @@ app.use("/callback/github", githubCallback);
 app.use("/auth/login", login);
 app.use("/api/config/public", publicConfigRouter);
 app.use("/config/public", publicConfigRouter);
+app.use("/api/config/blog", publicBlogRouter);
+app.use("/config/blog", publicBlogRouter);
 // user related route
 app.use("/user/create-project", userCreate);
 app.use("/user/delete-project", deleteProject);

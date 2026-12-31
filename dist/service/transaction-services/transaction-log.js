@@ -1,4 +1,5 @@
 import { prisma } from "../../lib/prisma.js";
+import { noteDashboardLog } from "../../lib/live-dashboard.js";
 export async function TransactionLogSaved(transactionData) {
     try {
         const candidateTxId = transactionData?.transaction_id
@@ -31,6 +32,14 @@ export async function TransactionLogSaved(transactionData) {
                 transaction_status: transactionData?.transaction_status || "PENDING",
                 transaction_bank: transactionData?.transaction_bank || "UNKNOWN",
             }
+        });
+        noteDashboardLog({
+            id: log.id,
+            event: log.event,
+            message: log.message,
+            transaction_status: log.transaction_status,
+            transaction_bank: log.transaction_bank,
+            created_at: log.created_at,
         });
         return {
             data: log,

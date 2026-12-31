@@ -6,9 +6,16 @@ const HOST = (process.env.HOST || "0.0.0.0").trim() || "0.0.0.0";
 async function bootstrap() {
     console.log(`[boot] starting node=${process.version} PORT=${PORT} HOST=${HOST} cwd=${process.cwd()}`);
     try {
+        const { runStartupSqlMigrations } = await import("./lib/run-startup-sql-migrations.js");
+        await runStartupSqlMigrations();
         const { default: app } = await import("./app.js");
         const { startWebhookOutboxWorker } = await import("./service/webhook-outbox.js");
-        const server = app.listen(PORT, HOST, () => {
+        const { createServer } = await import("node:http");
+        const { attachHealthSocket, attachDashboardSocket } = await import("./lib/health-socket.js");
+        const server = createServer(app);
+        attachHealthSocket(server);
+        attachDashboardSocket(server);
+        server.listen(PORT, HOST, () => {
             console.log(`[boot] listening on http://${HOST}:${PORT} (NODE_ENV=${process.env.NODE_ENV || "development"}) — map Dokploy/Traefik to this port`);
             if (!process.env.DATABASE_URL?.trim()) {
                 console.error("[boot] WARNING: DATABASE_URL is not set.");
