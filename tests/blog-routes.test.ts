@@ -1,0 +1,241 @@
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import "dotenv/config";
+
+process.env.DATABASE_URL =
+    process.env.DATABASE_URL || "postgresql://test:test@127.0.0.1:5432/yegnapay_test";
+process.env.SECRETE_KEY = process.env.SECRETE_KEY || "test-blog-secret-key-32-chars-ok";
+
+import Express from "express";
+import jwt from "jsonwebtoken";
+import sharp from "sharp";
+import { prisma } from "../lib/prisma.js";
+import blogRouter from "../routes/config/blog.js";
+import { BLOG_POSTS_SETTING_KEY } from "../lib/blog-posts.js";
+import { deleteBlogImageFromR2 } from "../lib/r2-storage.js";
+
+describe("blog config API routes with R2 upload", () => {
+    let server: Server;
+    let baseUrl = "";
+    let storedPosts: { posts: unknown[] } | null = null;
+    const uploadedKeys: string[] = [];
+
+    const origAdminFindFirst = prisma.admin.findFirst;
+    const origSettingFindUnique = prisma.platformSetting.findUnique;
+    const origSettingUpsert = prisma.platformSetting.upsert;
+
+    const mainAdminToken = jwt.sign(
+        { id: "admin-1", admin_email: "admin@yegnapay.com" },
+        process.env.SECRETE_KEY!,
+        { algorithm: "HS256" }
+    );
+    const supportToken = jwt.sign(
+        { id: "admin-2", admin_email: "support@yegnapay.com" },
+        process.env.SECRETE_KEY!,
+        { algorithm: "HS256" }
+    );
+
+    before(async () => {
+        (prisma.admin as unknown as { findFirst: unknown }).findFirst = async (args: {
+            where?: { user_email?: string };
+        }) => {
+            const email = args?.where?.user_email;
+            if (email === "admin@yegnapay.com") {
+                return {
+                    id: "admin-1",
+                    user_email: "admin@yegnapay.com",
+                    user_role: "main-admin",
+                    is_active: true,
+                };
+            }
+            if (email === "support@yegnapay.com") {
+                return {
+                    id: "admin-2",
+                    user_email: "support@yegnapay.com",
+                    user_role: "customer-support",
+                    is_active: true,
+                };
+            }
+            return null;
+        };
+
+        (prisma.platformSetting as unknown as { findUnique: unknown }).findUnique = async (args: {
+            where?: { key?: string };
+        }) => {
+            if (args?.where?.key === BLOG_POSTS_SETTING_KEY && storedPosts) {
+                return { key: BLOG_POSTS_SETTING_KEY, value: storedPosts, updated_at: new Date() };
+            }
+            return null;
+        };
+
+        (prisma.platformSetting as unknown as { upsert: unknown }).upsert = async (args: {
+            where?: { key?: string };
+            create?: { value: { posts: unknown[] } };
+            update?: { value: { posts: unknown[] } };
+        }) => {
+            if (args?.where?.key === BLOG_POSTS_SETTING_KEY) {
+                storedPosts = args.update?.value ?? args.create?.value ?? { posts: [] };
+                return { key: BLOG_POSTS_SETTING_KEY, value: storedPosts, updated_at: new Date() };
+            }
+            return null;
+        };
+
+        const app = Express();
+        app.use(Express.json());
+        app.use("/api/config/blog", blogRouter);
+
+        await new Promise<void>((resolve) => {
+            server = app.listen(0, "127.0.0.1", () => resolve());
+        });
+        const addr = server.address() as AddressInfo;
+        baseUrl = `http://127.0.0.1:${addr.port}/api/config/blog`;
+    });
+
+    after(async () => {
+        for (const key of uploadedKeys) {
+            await deleteBlogImageFromR2(key).catch(() => undefined);
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        (prisma.admin as unknown as { findFirst: unknown }).findFirst = origAdminFindFirst;
+        (prisma.platformSetting as unknown as { findUnique: unknown }).findUnique =
+            origSettingFindUnique;
+        (prisma.platformSetting as unknown as { upsert: unknown }).upsert = origSettingUpsert;
+    });
+
+    it("rejects unauthorized and customer-support uploads", async () => {
+        const resUnauth = await fetch(`${baseUrl}/image`, { method: "POST" });
+        assert.equal(resUnauth.status, 401);
+
+        const resSupport = await fetch(`${baseUrl}/image`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${supportToken}` },
+        });
+        assert.equal(resSupport.status, 403);
+    });
+
+    it("rejects unsupported file types cleanly", async () => {
+        const form = new FormData();
+        form.append("image", new Blob(["hello"], { type: "text/plain" }), "bad.txt");
+        const res = await fetch(`${baseUrl}/image`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${mainAdminToken}` },
+            body: form,
+        });
+        assert.equal(res.status, 400);
+        const json = (await res.json()) as { success: boolean };
+        assert.equal(json.success, false);
+    });
+
+    it("supports creating, fetching, and editing posts with and without R2 images", async () => {
+        const pngA = await sharp({
+            create: { width: 400, height: 225, channels: 3, background: { r: 5, g: 150, b: 105 } },
+        })
+            .png()
+            .toBuffer();
+
+        const pngB = await sharp({
+            create: { width: 400, height: 225, channels: 3, background: { r: 14, g: 116, b: 144 } },
+        })
+            .png()
+            .toBuffer();
+
+        // 1. Create post WITH image
+        const createForm = new FormData();
+        createForm.append("title", "Post With Banner");
+        createForm.append("description", "Has an R2 image");
+        createForm.append("excerpt", "Intro excerpt");
+        createForm.append("contentPreview", JSON.stringify(["Paragraph one", "Paragraph two"]));
+        createForm.append("category", "API");
+        createForm.append("image", new Blob([new Uint8Array(pngA)], { type: "image/png" }), "a.png");
+
+        const createWithImgRes = await fetch(baseUrl, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${mainAdminToken}` },
+            body: createForm,
+        });
+        assert.equal(createWithImgRes.status, 201);
+        const createdWithImg = (await createWithImgRes.json()) as {
+            success: boolean;
+            post: { id: string; slug: string; imageUrl?: string; imageKey?: string };
+        };
+        assert.equal(createdWithImg.success, true);
+        assert.ok(createdWithImg.post.imageUrl);
+        assert.ok(createdWithImg.post.imageKey);
+        const firstKey = createdWithImg.post.imageKey!;
+        uploadedKeys.push(firstKey);
+
+        // Verify GET /api/config/blog/image/:key serves WebP from R2
+        const imgFileName = firstKey.replace(/^blog\//, "");
+        const imgRes = await fetch(`${baseUrl}/image/${encodeURIComponent(imgFileName)}`);
+        assert.equal(imgRes.status, 200);
+        assert.equal(imgRes.headers.get("content-type"), "image/webp");
+        assert.equal(imgRes.headers.get("cross-origin-resource-policy"), "cross-origin");
+        assert.ok((await imgRes.arrayBuffer()).byteLength > 0);
+
+        // 2. Create post WITHOUT image
+        const createNoImgRes = await fetch(baseUrl, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${mainAdminToken}`,
+            },
+            body: JSON.stringify({
+                title: "Post Without Image",
+                description: "Text only post",
+                excerpt: "Text excerpt",
+                contentPreview: ["Only text here"],
+                category: "Guides",
+            }),
+        });
+        assert.equal(createNoImgRes.status, 201);
+        const createdNoImg = (await createNoImgRes.json()) as {
+            post: { id: string; imageUrl?: string; imageKey?: string };
+        };
+        assert.equal(createdNoImg.post.imageUrl, undefined);
+        assert.equal(createdNoImg.post.imageKey, undefined);
+
+        // 3. Public listing returns both posts accurately
+        const listRes = await fetch(baseUrl);
+        assert.equal(listRes.status, 200);
+        const listData = (await listRes.json()) as {
+            success: boolean;
+            posts: Array<{ title: string; imageUrl?: string }>;
+        };
+        assert.equal(listData.success, true);
+        assert.equal(listData.posts.length, 2);
+        const withImg = listData.posts.find((p) => p.title === "Post With Banner");
+        const withoutImg = listData.posts.find((p) => p.title === "Post Without Image");
+        assert.ok(withImg?.imageUrl);
+        assert.equal(withoutImg?.imageUrl, undefined);
+
+        // 4. Edit post and replace its image (old R2 object should be deleted)
+        const editForm = new FormData();
+        editForm.append("title", "Post With Updated Banner");
+        editForm.append("image", new Blob([new Uint8Array(pngB)], { type: "image/png" }), "b.png");
+
+        const editRes = await fetch(`${baseUrl}/${encodeURIComponent(createdWithImg.post.id)}`, {
+            method: "PUT",
+            headers: { Authorization: `Bearer ${mainAdminToken}` },
+            body: editForm,
+        });
+        assert.equal(editRes.status, 200);
+        const edited = (await editRes.json()) as {
+            success: boolean;
+            post: { imageKey?: string; imageUrl?: string };
+        };
+        assert.ok(edited.post.imageKey);
+        assert.notEqual(edited.post.imageKey, firstKey);
+        uploadedKeys.push(edited.post.imageKey!);
+
+        // Old R2 object should now return 404
+        const oldImgRes = await fetch(`${baseUrl}/image/${encodeURIComponent(imgFileName)}`);
+        assert.equal(oldImgRes.status, 404);
+
+        // New R2 object should return 200
+        const newImgFileName = edited.post.imageKey!.replace(/^blog\//, "");
+        const newImgRes = await fetch(`${baseUrl}/image/${encodeURIComponent(newImgFileName)}`);
+        assert.equal(newImgRes.status, 200);
+    });
+});
