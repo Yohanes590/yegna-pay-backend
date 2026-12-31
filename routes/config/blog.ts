@@ -86,9 +86,25 @@ function getAdminJwtSecrets(): string[] {
     return secrets;
 }
 
-async function consumeAdminMediaGrant(rawGrant: string): Promise<string | null> {
-    if (!SAFE_BLOG_GRANT_RE.test(rawGrant)) {
+type GrantConsumeResult =
+    | { ok: true; adminEmail: string }
+    | { ok: false; reason: "grant_invalid" | "grant_not_found" | "grant_expired" };
+
+async function getPostgresNowMs(): Promise<number | null> {
+    try {
+        const rows = (await prisma.$queryRawUnsafe(
+            "SELECT (EXTRACT(EPOCH FROM NOW()) * 1000)::double precision AS now_ms"
+        )) as Array<{ now_ms?: unknown }> | undefined;
+        const val = Number(rows?.[0]?.now_ms);
+        return Number.isFinite(val) && val > 0 ? val : null;
+    } catch {
         return null;
+    }
+}
+
+async function consumeAdminMediaGrant(rawGrant: string): Promise<GrantConsumeResult> {
+    if (!SAFE_BLOG_GRANT_RE.test(rawGrant)) {
+        return { ok: false, reason: "grant_invalid" };
     }
 
     const grantHash = crypto.createHash("sha256").update(rawGrant).digest("hex");
@@ -96,21 +112,43 @@ async function consumeAdminMediaGrant(rawGrant: string): Promise<string | null> 
     const record = await prisma.platformSetting.findUnique({ where: { key } });
     const consumed = await prisma.platformSetting.deleteMany({ where: { key } });
     if (!record || consumed.count !== 1) {
-        return null;
+        return { ok: false, reason: "grant_not_found" };
     }
 
-    const payload = record.value as { adminEmail?: unknown; action?: unknown; expiresAt?: unknown } | null;
+    const payload = record.value as {
+        adminEmail?: unknown;
+        action?: unknown;
+        expiresAt?: unknown;
+        clockSource?: unknown;
+    } | null;
     const expiresAt = typeof payload?.expiresAt === "number" ? payload.expiresAt : 0;
     const adminEmail = typeof payload?.adminEmail === "string" ? payload.adminEmail.trim() : "";
-    if (payload?.action !== "blog_media" || !adminEmail || expiresAt <= Date.now()) {
-        return null;
+    if (payload?.action !== "blog_media" || !adminEmail) {
+        return { ok: false, reason: "grant_invalid" };
     }
 
-    return adminEmail;
+    const nowMs = payload?.clockSource === "pg" ? (await getPostgresNowMs()) ?? Date.now() : Date.now();
+    if (expiresAt <= nowMs) {
+        return { ok: false, reason: "grant_expired" };
+    }
+
+    return { ok: true, adminEmail };
+}
+
+function extractAdminTokenFromRequest(req: Request): string {
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const bodyToken =
+        req.body && typeof req.body === "object" && typeof (req.body as { token?: unknown }).token === "string"
+            ? String((req.body as { token: string }).token).trim()
+            : "";
+    const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
+    return bearer || headerToken || bodyToken;
 }
 
 async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunction) {
     let adminEmail: string | undefined;
+    let grantFailureReason: "grant_invalid" | "grant_not_found" | "grant_expired" | null = null;
 
     const rawGrant =
         typeof req.headers["x-blog-admin-grant"] === "string"
@@ -119,26 +157,33 @@ async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunct
 
     if (rawGrant) {
         try {
-            const grantedEmail = await consumeAdminMediaGrant(rawGrant);
-            if (!grantedEmail) {
-                return res.status(401).json({ success: false, message: "Invalid or expired admin upload grant." });
+            const grantResult = await consumeAdminMediaGrant(rawGrant);
+            if (grantResult.ok) {
+                adminEmail = grantResult.adminEmail;
+            } else {
+                grantFailureReason = grantResult.reason;
             }
-            adminEmail = grantedEmail;
         } catch (error: unknown) {
             console.error("[blog admin grant auth]", error instanceof Error ? error.message : error);
-            return res.status(500).json({ success: false, message: "Failed to verify admin upload grant." });
+            grantFailureReason = "grant_invalid";
         }
-    } else {
-        const authHeader = req.headers.authorization;
-        const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const bodyToken =
-            req.body && typeof req.body === "object" && typeof (req.body as { token?: unknown }).token === "string"
-                ? String((req.body as { token: string }).token).trim()
-                : "";
-        const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
-        const token = bearer || headerToken || bodyToken;
+    }
+
+    if (!adminEmail) {
+        const token = extractAdminTokenFromRequest(req);
 
         if (!token) {
+            if (grantFailureReason) {
+                return res.status(401).json({
+                    success: false,
+                    message:
+                        grantFailureReason === "grant_not_found"
+                            ? "Admin upload grant not found in backend database (verify Vercel and Dokploy share the same DATABASE_URL)."
+                            : grantFailureReason === "grant_expired"
+                              ? "Admin upload grant expired. Please try uploading again."
+                              : "Invalid admin upload grant.",
+                });
+            }
             return res.status(401).json({ success: false, message: "Unauthorized admin access." });
         }
 
@@ -158,6 +203,23 @@ async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunct
         }
 
         if (!verifiedPayload) {
+            if (grantFailureReason === "grant_not_found") {
+                return res.status(401).json({
+                    success: false,
+                    message:
+                        "Upload grant not found in backend database (Vercel and Dokploy may use different DATABASE_URLs) and admin JWT did not match backend SECRETE_KEY / ADMIN_SECRETE_KEY.",
+                });
+            }
+            if (grantFailureReason === "grant_expired") {
+                return res.status(401).json({
+                    success: false,
+                    message:
+                        "Admin upload grant expired and admin JWT did not match backend SECRETE_KEY / ADMIN_SECRETE_KEY.",
+                });
+            }
+            if (grantFailureReason) {
+                return res.status(401).json({ success: false, message: "Invalid or expired admin upload grant." });
+            }
             return res.status(401).json({ success: false, message: "Invalid or expired admin token." });
         }
 

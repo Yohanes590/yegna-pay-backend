@@ -61,52 +61,82 @@ function getAdminJwtSecrets() {
     }
     return secrets;
 }
+async function getPostgresNowMs() {
+    try {
+        const rows = (await prisma.$queryRawUnsafe("SELECT (EXTRACT(EPOCH FROM NOW()) * 1000)::double precision AS now_ms"));
+        const val = Number(rows?.[0]?.now_ms);
+        return Number.isFinite(val) && val > 0 ? val : null;
+    }
+    catch {
+        return null;
+    }
+}
 async function consumeAdminMediaGrant(rawGrant) {
     if (!SAFE_BLOG_GRANT_RE.test(rawGrant)) {
-        return null;
+        return { ok: false, reason: "grant_invalid" };
     }
     const grantHash = crypto.createHash("sha256").update(rawGrant).digest("hex");
     const key = `${BLOG_MEDIA_GRANT_PREFIX}${grantHash}`;
     const record = await prisma.platformSetting.findUnique({ where: { key } });
     const consumed = await prisma.platformSetting.deleteMany({ where: { key } });
     if (!record || consumed.count !== 1) {
-        return null;
+        return { ok: false, reason: "grant_not_found" };
     }
     const payload = record.value;
     const expiresAt = typeof payload?.expiresAt === "number" ? payload.expiresAt : 0;
     const adminEmail = typeof payload?.adminEmail === "string" ? payload.adminEmail.trim() : "";
-    if (payload?.action !== "blog_media" || !adminEmail || expiresAt <= Date.now()) {
-        return null;
+    if (payload?.action !== "blog_media" || !adminEmail) {
+        return { ok: false, reason: "grant_invalid" };
     }
-    return adminEmail;
+    const nowMs = payload?.clockSource === "pg" ? (await getPostgresNowMs()) ?? Date.now() : Date.now();
+    if (expiresAt <= nowMs) {
+        return { ok: false, reason: "grant_expired" };
+    }
+    return { ok: true, adminEmail };
+}
+function extractAdminTokenFromRequest(req) {
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const bodyToken = req.body && typeof req.body === "object" && typeof req.body.token === "string"
+        ? String(req.body.token).trim()
+        : "";
+    const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
+    return bearer || headerToken || bodyToken;
 }
 async function requireAdminBlogAuth(req, res, next) {
     let adminEmail;
+    let grantFailureReason = null;
     const rawGrant = typeof req.headers["x-blog-admin-grant"] === "string"
         ? req.headers["x-blog-admin-grant"].trim()
         : "";
     if (rawGrant) {
         try {
-            const grantedEmail = await consumeAdminMediaGrant(rawGrant);
-            if (!grantedEmail) {
-                return res.status(401).json({ success: false, message: "Invalid or expired admin upload grant." });
+            const grantResult = await consumeAdminMediaGrant(rawGrant);
+            if (grantResult.ok) {
+                adminEmail = grantResult.adminEmail;
             }
-            adminEmail = grantedEmail;
+            else {
+                grantFailureReason = grantResult.reason;
+            }
         }
         catch (error) {
             console.error("[blog admin grant auth]", error instanceof Error ? error.message : error);
-            return res.status(500).json({ success: false, message: "Failed to verify admin upload grant." });
+            grantFailureReason = "grant_invalid";
         }
     }
-    else {
-        const authHeader = req.headers.authorization;
-        const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const bodyToken = req.body && typeof req.body === "object" && typeof req.body.token === "string"
-            ? String(req.body.token).trim()
-            : "";
-        const headerToken = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"].trim() : "";
-        const token = bearer || headerToken || bodyToken;
+    if (!adminEmail) {
+        const token = extractAdminTokenFromRequest(req);
         if (!token) {
+            if (grantFailureReason) {
+                return res.status(401).json({
+                    success: false,
+                    message: grantFailureReason === "grant_not_found"
+                        ? "Admin upload grant not found in backend database (verify Vercel and Dokploy share the same DATABASE_URL)."
+                        : grantFailureReason === "grant_expired"
+                            ? "Admin upload grant expired. Please try uploading again."
+                            : "Invalid admin upload grant.",
+                });
+            }
             return res.status(401).json({ success: false, message: "Unauthorized admin access." });
         }
         const secrets = getAdminJwtSecrets();
@@ -124,6 +154,21 @@ async function requireAdminBlogAuth(req, res, next) {
             }
         }
         if (!verifiedPayload) {
+            if (grantFailureReason === "grant_not_found") {
+                return res.status(401).json({
+                    success: false,
+                    message: "Upload grant not found in backend database (Vercel and Dokploy may use different DATABASE_URLs) and admin JWT did not match backend SECRETE_KEY / ADMIN_SECRETE_KEY.",
+                });
+            }
+            if (grantFailureReason === "grant_expired") {
+                return res.status(401).json({
+                    success: false,
+                    message: "Admin upload grant expired and admin JWT did not match backend SECRETE_KEY / ADMIN_SECRETE_KEY.",
+                });
+            }
+            if (grantFailureReason) {
+                return res.status(401).json({ success: false, message: "Invalid or expired admin upload grant." });
+            }
             return res.status(401).json({ success: false, message: "Invalid or expired admin token." });
         }
         adminEmail = typeof verifiedPayload.admin_email === "string" ? verifiedPayload.admin_email : undefined;

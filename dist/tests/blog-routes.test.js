@@ -254,7 +254,7 @@ describe("blog config API routes with R2 upload", () => {
             const grantPayload = (await grantRes.json());
             assert.ok(grantPayload.imageKey);
             uploadedKeys.push(grantPayload.imageKey);
-            // Reusing the consumed single-use grant must fail with 401
+            // Reusing the consumed single-use grant with invalid JWT must fail with 401
             const replayForm = new FormData();
             replayForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "replay.png");
             const replayRes = await fetch(`${baseUrl}/image`, {
@@ -266,6 +266,24 @@ describe("blog config API routes with R2 upload", () => {
                 body: replayForm,
             });
             assert.equal(replayRes.status, 401);
+            const replayJson = (await replayRes.json());
+            assert.match(replayJson.message || "", /grant not found/i);
+            // Missing grant still falls back cleanly when valid ADMIN_SECRETE_KEY JWT is sent
+            process.env.ADMIN_SECRETE_KEY = separateSecret;
+            const fallbackForm = new FormData();
+            fallbackForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "fallback.png");
+            const fallbackRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${separateJwt}`,
+                    "x-blog-admin-grant": rawGrant,
+                },
+                body: fallbackForm,
+            });
+            assert.equal(fallbackRes.status, 201);
+            const fallbackPayload = (await fallbackRes.json());
+            assert.ok(fallbackPayload.imageKey);
+            uploadedKeys.push(fallbackPayload.imageKey);
         }
         finally {
             if (origAdminSecret === undefined) {
