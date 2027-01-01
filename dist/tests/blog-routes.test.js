@@ -175,9 +175,10 @@ describe("blog config API routes with R2 upload", () => {
         const createdNoImg = (await createNoImgRes.json());
         assert.equal(createdNoImg.post.imageUrl, undefined);
         assert.equal(createdNoImg.post.imageKey, undefined);
-        // 3. Public listing returns both posts accurately
+        // 3. Public listing returns both posts accurately without CDN caching
         const listRes = await fetch(baseUrl);
         assert.equal(listRes.status, 200);
+        assert.equal(listRes.headers.get("cache-control"), "no-store, must-revalidate");
         const listData = (await listRes.json());
         assert.equal(listData.success, true);
         assert.equal(listData.posts.length, 2);
@@ -209,9 +210,11 @@ describe("blog config API routes with R2 upload", () => {
     });
     it("accepts ADMIN_SECRETE_KEY and single-use DB upload grants across mismatched secrets", async () => {
         const origAdminSecret = process.env.ADMIN_SECRETE_KEY;
+        const origStdAdminSecret = process.env.ADMIN_SECRET_KEY;
         try {
             const separateSecret = "vercel-admin-secret-distinct-key-123";
             process.env.ADMIN_SECRETE_KEY = separateSecret;
+            delete process.env.ADMIN_SECRET_KEY;
             const separateJwt = jwt.sign({ id: "admin-1", admin_email: "admin@yegnapay.com" }, separateSecret, { algorithm: "HS256" });
             const pngSample = await sharp({
                 create: { width: 120, height: 80, channels: 3, background: { r: 16, g: 185, b: 129 } },
@@ -268,8 +271,9 @@ describe("blog config API routes with R2 upload", () => {
             assert.equal(replayRes.status, 401);
             const replayJson = (await replayRes.json());
             assert.match(replayJson.message || "", /grant not found/i);
-            // Missing grant still falls back cleanly when valid ADMIN_SECRETE_KEY JWT is sent
-            process.env.ADMIN_SECRETE_KEY = separateSecret;
+            // Missing grant still falls back cleanly when valid ADMIN_SECRET_KEY (standard spelling) JWT is sent
+            delete process.env.ADMIN_SECRETE_KEY;
+            process.env.ADMIN_SECRET_KEY = separateSecret;
             const fallbackForm = new FormData();
             fallbackForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "fallback.png");
             const fallbackRes = await fetch(`${baseUrl}/image`, {
@@ -291,6 +295,12 @@ describe("blog config API routes with R2 upload", () => {
             }
             else {
                 process.env.ADMIN_SECRETE_KEY = origAdminSecret;
+            }
+            if (origStdAdminSecret === undefined) {
+                delete process.env.ADMIN_SECRET_KEY;
+            }
+            else {
+                process.env.ADMIN_SECRET_KEY = origStdAdminSecret;
             }
         }
     });
