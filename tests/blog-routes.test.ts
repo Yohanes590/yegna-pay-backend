@@ -339,9 +339,9 @@ describe("blog config API routes with R2 upload", () => {
             const replayJson = (await replayRes.json()) as { message?: string };
             assert.match(replayJson.message || "", /grant not found/i);
 
-            // Missing grant still falls back cleanly when valid ADMIN_SECRET_KEY (standard spelling) JWT is sent
+            // Missing grant still falls back cleanly when valid ADMIN_SECRET_KEY (standard spelling) or quoted secret JWT is sent
             delete process.env.ADMIN_SECRETE_KEY;
-            process.env.ADMIN_SECRET_KEY = separateSecret;
+            process.env.ADMIN_SECRET_KEY = `'${separateSecret}'`;
             const fallbackForm = new FormData();
             fallbackForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "fallback.png");
             const fallbackRes = await fetch(`${baseUrl}/image`, {

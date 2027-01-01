@@ -80,9 +80,21 @@ function getAdminJwtSecrets(): string[] {
     const secrets: string[] = [];
     for (const raw of candidates) {
         const clean = (raw || "").trim();
-        if (clean && !seen.has(clean)) {
+        if (!clean) continue;
+        if (!seen.has(clean)) {
             seen.add(clean);
             secrets.push(clean);
+        }
+        if (
+            clean.length >= 2 &&
+            ((clean.startsWith("'") && clean.endsWith("'")) ||
+                (clean.startsWith('"') && clean.endsWith('"')))
+        ) {
+            const unquoted = clean.slice(1, -1).trim();
+            if (unquoted && !seen.has(unquoted)) {
+                seen.add(unquoted);
+                secrets.push(unquoted);
+            }
         }
     }
     return secrets;
