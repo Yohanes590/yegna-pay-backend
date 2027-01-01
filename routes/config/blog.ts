@@ -67,23 +67,29 @@ function handleOptionalBlogImageUpload(req: Request, res: Response, next: NextFu
 const BLOG_MEDIA_GRANT_PREFIX = "__blog_media_grant:";
 const SAFE_BLOG_GRANT_RE = /^[a-f0-9]{64}$/;
 
-function getAdminJwtSecrets(): string[] {
-    const candidates = [
-        process.env.ADMIN_SECRETE_KEY,
-        process.env.ADMIN_SECRET_KEY,
-        process.env.ADMIN_JWT_SECRET,
-        process.env.SECRETE_KEY,
-        process.env.SECRET_KEY,
-        process.env.JWT_SECRET,
-    ];
+type AdminSecretCandidate = {
+    envName: string;
+    secret: string;
+};
+
+const BACKEND_ADMIN_SECRET_ENVS = [
+    "ADMIN_SECRETE_KEY",
+    "ADMIN_SECRET_KEY",
+    "ADMIN_JWT_SECRET",
+    "SECRETE_KEY",
+    "SECRET_KEY",
+    "JWT_SECRET",
+] as const;
+
+function getAdminJwtSecrets(): AdminSecretCandidate[] {
     const seen = new Set<string>();
-    const secrets: string[] = [];
-    for (const raw of candidates) {
-        const clean = (raw || "").trim();
+    const secrets: AdminSecretCandidate[] = [];
+    for (const envName of BACKEND_ADMIN_SECRET_ENVS) {
+        const clean = (process.env[envName] || "").trim();
         if (!clean) continue;
         if (!seen.has(clean)) {
             seen.add(clean);
-            secrets.push(clean);
+            secrets.push({ envName, secret: clean });
         }
         if (
             clean.length >= 2 &&
@@ -93,7 +99,7 @@ function getAdminJwtSecrets(): string[] {
             const unquoted = clean.slice(1, -1).trim();
             if (unquoted && !seen.has(unquoted)) {
                 seen.add(unquoted);
-                secrets.push(unquoted);
+                secrets.push({ envName, secret: unquoted });
             }
         }
     }
@@ -104,13 +110,19 @@ type GrantConsumeResult =
     | { ok: true; adminEmail: string }
     | { ok: false; reason: "grant_invalid" | "grant_not_found" | "grant_expired" };
 
-async function getPostgresNowMs(): Promise<number | null> {
+async function getPostgresIdentityAndNowMs(): Promise<{ db: string; schema: string; nowMs: number } | null> {
     try {
         const rows = (await prisma.$queryRawUnsafe(
-            "SELECT (EXTRACT(EPOCH FROM NOW()) * 1000)::double precision AS now_ms"
-        )) as Array<{ now_ms?: unknown }> | undefined;
-        const val = Number(rows?.[0]?.now_ms);
-        return Number.isFinite(val) && val > 0 ? val : null;
+            "SELECT current_database() AS db, current_schema() AS schema, (EXTRACT(EPOCH FROM NOW()) * 1000)::double precision AS now_ms"
+        )) as Array<{ db?: unknown; schema?: unknown; now_ms?: unknown }> | undefined;
+        const row = rows?.[0];
+        const val = Number(row?.now_ms);
+        if (!Number.isFinite(val) || val <= 0) return null;
+        return {
+            db: typeof row?.db === "string" ? row.db : "unknown",
+            schema: typeof row?.schema === "string" ? row.schema : "unknown",
+            nowMs: val,
+        };
     } catch {
         return null;
     }
@@ -118,14 +130,25 @@ async function getPostgresNowMs(): Promise<number | null> {
 
 async function consumeAdminMediaGrant(rawGrant: string): Promise<GrantConsumeResult> {
     if (!SAFE_BLOG_GRANT_RE.test(rawGrant)) {
+        console.warn("[blog-admin-auth] grant lookup rejected", { status: "grant_invalid_format" });
         return { ok: false, reason: "grant_invalid" };
     }
 
     const grantHash = crypto.createHash("sha256").update(rawGrant).digest("hex");
+    const hashPrefix = grantHash.slice(0, 8);
     const key = `${BLOG_MEDIA_GRANT_PREFIX}${grantHash}`;
+    const pgInfo = await getPostgresIdentityAndNowMs();
     const record = await prisma.platformSetting.findUnique({ where: { key } });
     const consumed = await prisma.platformSetting.deleteMany({ where: { key } });
     if (!record || consumed.count !== 1) {
+        console.warn("[blog-admin-auth] grant lookup failed", {
+            hashPrefix,
+            status: "grant_not_found",
+            recordFound: Boolean(record),
+            consumedCount: consumed.count,
+            db: pgInfo?.db || "unknown",
+            schema: pgInfo?.schema || "unknown",
+        });
         return { ok: false, reason: "grant_not_found" };
     }
 
@@ -138,14 +161,36 @@ async function consumeAdminMediaGrant(rawGrant: string): Promise<GrantConsumeRes
     const expiresAt = typeof payload?.expiresAt === "number" ? payload.expiresAt : 0;
     const adminEmail = typeof payload?.adminEmail === "string" ? payload.adminEmail.trim() : "";
     if (payload?.action !== "blog_media" || !adminEmail) {
+        console.warn("[blog-admin-auth] grant lookup rejected", {
+            hashPrefix,
+            status: "grant_invalid_payload",
+            db: pgInfo?.db || "unknown",
+            schema: pgInfo?.schema || "unknown",
+        });
         return { ok: false, reason: "grant_invalid" };
     }
 
-    const nowMs = payload?.clockSource === "pg" ? (await getPostgresNowMs()) ?? Date.now() : Date.now();
+    const clockSource = payload?.clockSource === "pg" && pgInfo ? "pg" : "js";
+    const nowMs = clockSource === "pg" && pgInfo ? pgInfo.nowMs : Date.now();
     if (expiresAt <= nowMs) {
+        console.warn("[blog-admin-auth] grant expired", {
+            hashPrefix,
+            status: "grant_expired",
+            expiredByMs: Math.round(nowMs - expiresAt),
+            clockSource,
+            db: pgInfo?.db || "unknown",
+            schema: pgInfo?.schema || "unknown",
+        });
         return { ok: false, reason: "grant_expired" };
     }
 
+    console.info("[blog-admin-auth] grant consumed", {
+        hashPrefix,
+        status: "valid",
+        clockSource,
+        db: pgInfo?.db || "unknown",
+        schema: pgInfo?.schema || "unknown",
+    });
     return { ok: true, adminEmail };
 }
 
@@ -203,20 +248,31 @@ async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunct
 
         const secrets = getAdminJwtSecrets();
         if (secrets.length === 0) {
+            console.error("[blog-admin-auth] missing admin JWT secrets", {
+                missingEnv: [...BACKEND_ADMIN_SECRET_ENVS],
+            });
             return res.status(500).json({ success: false, message: "Server admin authentication is not configured." });
         }
 
         let verifiedPayload: JwtPayload | null = null;
-        for (const secret of secrets) {
+        let matchedEnv: string | null = null;
+        let lastJwtError = "VerifyError";
+        for (const candidate of secrets) {
             try {
-                verifiedPayload = jwt.verify(token, secret) as JwtPayload;
+                verifiedPayload = jwt.verify(token, candidate.secret, { algorithms: ["HS256"] }) as JwtPayload;
+                matchedEnv = candidate.envName;
                 break;
-            } catch {
-                // Try the next configured secret
+            } catch (error: unknown) {
+                lastJwtError = error instanceof Error ? error.name : "VerifyError";
             }
         }
 
         if (!verifiedPayload) {
+            console.warn("[blog-admin-auth] jwt verification failed", {
+                errorName: lastJwtError,
+                configuredSecretEnvs: Array.from(new Set(secrets.map((s) => s.envName))),
+                grantFailureReason,
+            });
             if (grantFailureReason === "grant_not_found") {
                 return res.status(401).json({
                     success: false,
@@ -236,6 +292,8 @@ async function requireAdminBlogAuth(req: Request, res: Response, next: NextFunct
             }
             return res.status(401).json({ success: false, message: "Invalid or expired admin token." });
         }
+
+        console.info("[blog-admin-auth] jwt verified", { matchedEnv });
 
         adminEmail = typeof verifiedPayload.admin_email === "string" ? verifiedPayload.admin_email : undefined;
         if (!adminEmail) {

@@ -288,6 +288,37 @@ describe("blog config API routes with R2 upload", () => {
             const fallbackPayload = (await fallbackRes.json());
             assert.ok(fallbackPayload.imageKey);
             uploadedKeys.push(fallbackPayload.imageKey);
+            // Expired grant with invalid JWT must fail with 401
+            delete process.env.ADMIN_SECRET_KEY;
+            const expiredGrant = crypto.randomBytes(32).toString("hex");
+            const expiredHash = crypto.createHash("sha256").update(expiredGrant).digest("hex");
+            grantStore.set(`__blog_media_grant:${expiredHash}`, {
+                value: {
+                    adminEmail: "admin@yegnapay.com",
+                    action: "blog_media",
+                    expiresAt: Date.now() - 10_000,
+                },
+                updated_at: new Date(),
+            });
+            const expiredForm = new FormData();
+            expiredForm.append("image", new Blob([new Uint8Array(pngSample)], { type: "image/png" }), "expired.png");
+            const expiredRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer invalid-jwt-token`,
+                    "x-blog-admin-grant": expiredGrant,
+                },
+                body: expiredForm,
+            });
+            assert.equal(expiredRes.status, 401);
+            const expiredJson = (await expiredRes.json());
+            assert.match(expiredJson.message || "", /expired/i);
+            // Invalid JWT without grant must fail with 401
+            const invalidJwtRes = await fetch(`${baseUrl}/image`, {
+                method: "POST",
+                headers: { Authorization: "Bearer invalid-jwt-token" },
+            });
+            assert.equal(invalidJwtRes.status, 401);
         }
         finally {
             if (origAdminSecret === undefined) {
