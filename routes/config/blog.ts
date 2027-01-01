@@ -70,8 +70,10 @@ const SAFE_BLOG_GRANT_RE = /^[a-f0-9]{64}$/;
 function getAdminJwtSecrets(): string[] {
     const candidates = [
         process.env.ADMIN_SECRETE_KEY,
+        process.env.ADMIN_SECRET_KEY,
         process.env.ADMIN_JWT_SECRET,
         process.env.SECRETE_KEY,
+        process.env.SECRET_KEY,
         process.env.JWT_SECRET,
     ];
     const seen = new Set<string>();
@@ -375,12 +377,14 @@ function buildPostFromBody(
 router.get("/", async (_req, res) => {
     try {
         const posts = await readPublishedBlogPosts();
+        res.setHeader("Cache-Control", "no-store, must-revalidate");
         return res.status(200).json({
             success: true,
             posts,
         });
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : "Failed to load blog posts";
+        res.setHeader("Cache-Control", "no-store, must-revalidate");
         return res.status(500).json({ success: false, message, posts: [] });
     }
 });
@@ -462,9 +466,11 @@ router.delete("/image", requireAdminBlogAuth, async (req, res) => {
 router.get("/admin", requireAdminBlogAuth, async (_req, res) => {
     try {
         const posts = await readAllBlogPosts();
+        res.setHeader("Cache-Control", "no-store, must-revalidate");
         return res.status(200).json({ success: true, posts });
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : "Failed to load blog posts";
+        res.setHeader("Cache-Control", "no-store, must-revalidate");
         return res.status(500).json({ success: false, message, posts: [] });
     }
 });
